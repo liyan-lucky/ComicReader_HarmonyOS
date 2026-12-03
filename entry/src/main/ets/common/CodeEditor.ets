@@ -2,6 +2,8 @@
 // 参考 QuickEdit 高级版的核心编辑功能，为 HarmonyOS 适配的轻量级代码编辑器
 // 支持行号、语法高亮、搜索、缩进控制、只读查看模式
 
+import { LazyArrayDataSource } from './LazyArrayDataSource';
+
 export interface CodeEditorTheme {
   background: string;
   text: string;
@@ -210,37 +212,4 @@ export function validateJson(text: string): ValidationResult {
 }
 
 // 行数据源：用于 LazyForEach 虚拟化渲染，避免大量行导致 OOM
-export class LineDataSource implements IDataSource {
-  private lines: string[] = [];
-  private listeners: DataChangeListener[] = [];
-
-  constructor(lines: string[]) {
-    this.lines = lines;
-  }
-
-  totalCount(): number {
-    return this.lines.length;
-  }
-
-  getData(index: number): string {
-    return this.lines[index];
-  }
-
-  updateData(lines: string[]): void {
-    this.lines = lines;
-    for (const listener of this.listeners) {
-      listener.onDataReloaded();
-    }
-  }
-
-  registerDataChangeListener(listener: DataChangeListener): void {
-    this.listeners.push(listener);
-  }
-
-  unregisterDataChangeListener(listener: DataChangeListener): void {
-    const idx = this.listeners.indexOf(listener);
-    if (idx >= 0) {
-      this.listeners.splice(idx, 1);
-    }
-  }
-}
+export class LineDataSource extends LazyArrayDataSource<string> {}

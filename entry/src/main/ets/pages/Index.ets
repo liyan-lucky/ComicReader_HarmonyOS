@@ -1,4 +1,5 @@
 import webview from '@ohos.web.webview';
+import { display } from '@kit.ArkUI';
 import { ComicSourceRule, SearchResultItem, ChapterItem, ReaderImageItem, ReaderImageCompleteEvent, ReaderChapterSpan, ReadingHistoryItem, BookshelfItem, SearchEngineConfig, RemoteCatalog, CatalogCategory, CatalogItem, CatalogSource, CoverAccuracyIndex, CoverAccuracyEntry } from '../model/ComicModels';
 import { DEFAULT_SOURCES, SEARCHABLE_COMIC_SOURCES, RULE_TEMPLATE, ruleForPublicUrl, VERIFIED_DOMAIN_COUNT, PUBLIC_ACCESS_DOMAIN_COUNT, isComicDomain, registerDynamicDomains } from '../common/SourceRules';
 import { HttpClient } from '../common/HttpClient';
@@ -7,6 +8,7 @@ import { looksLikeUrl, normalizeUserUrl } from '../common/UrlUtil';
 import { DEFAULT_SEARCH_ENGINES, buildEngineQuery, buildSearchEngineUrl, parseSearchEngineResults, isEngineConfigured, engineHeaders, searchEngineUserAgent, searchFilterConfig, buildDebugMatchInfo, setSearchResultFilterMode } from '../common/SearchEngines';
 import { RemoteRuleService, DEFAULT_REMOTE_RULE_URL } from '../common/RemoteRuleService';
 import { CatalogService } from '../common/CatalogService';
+import { LazyArrayDataSource } from '../common/LazyArrayDataSource';
 import { APP_VERSION, APP_BUILD_TIME } from '../common/BuildInfo';
 import {
   buildInternetArchiveSearchUrl, parseInternetArchiveSearch,
@@ -60,6 +62,7 @@ struct Index {
   @State private blockedUrls: string[] = [];
   @State private editorMode: string = 'advanced';
   @State private editorScrollY: number = 0;
+  private editorLineScroller: Scroller = new Scroller();
   @State private editorEditable: boolean = false;
   @State private editorLanguage: string = 'text';
   @State private searchEngines: SearchEngineConfig[] = DEFAULT_SEARCH_ENGINES;
@@ -72,7 +75,10 @@ struct Index {
   @State private remoteCatalog: RemoteCatalog | null = null;
   @State private catalogCategories: CatalogCategory[] = [];
   @State private selectedCatalogCategory: string = '';
-  @State private catalogItems: CatalogItem[] = [];
+  private shelfSource: LazyArrayDataSource<CatalogItem> = new LazyArrayDataSource<CatalogItem>([]);
+  private shelfPreviewSource: LazyArrayDataSource<CatalogItem> = new LazyArrayDataSource<CatalogItem>([]);
+  private shelfCategoryItems: Map<string, CatalogItem[]> = new Map<string, CatalogItem[]>();
+  @State private shelfItemCount: number = 0;
   @State private catalogLoading: boolean = false;
   @State @Watch('onCatalogUpdateStatusChanged') private catalogUpdateStatus: string = '';
   @State private catalogCheckingOnline: boolean = false;
@@ -87,10 +93,12 @@ struct Index {
   @State private ruleReceivedBytes: number = 0;
   @State private ruleTotalBytes: number = 0;
   @State private shelfPanOffset: number = 0;
-  @State private shelfPanStartX: number = 0;
-  @State private shelfIsPanning: boolean = false;
+  private shelfDragCategory: string = '';
+  private shelfBookOpen: boolean = false;
+  private shelfOpenSequence: number = 0;
+  private catalogByDetail: Map<string, CatalogItem> = new Map<string, CatalogItem>();
+  private readableCatalogByTitle: Map<string, CatalogItem> = new Map<string, CatalogItem>();
   @State private shelfViewportWidth: number = 360;
-  @State private shelfAdjacentItems: CatalogItem[] = [];
   @State private shelfAdjacentDir: number = 0;
   @State private currentTitle: string = '';
   @State private currentUrl: string = '';
@@ -112,7 +120,6 @@ struct Index {
   private webLoadingTimeoutId: number = -1;
   private readerHintTimerId: number = -1;
   private focusTimerId: number = -1;
-  private shelfCategoryTimerId: number = -1;
   private cachedReadingOrder: ChapterItem[] = [];
   private cachedDisplayedChapters: ChapterItem[] = [];
   private chaptersCacheDirty: boolean = true;
@@ -313,6 +320,8 @@ struct Index {
   @State private editorStatsWords: number = 0;
   @State private editorStatsChars: number = 0;
   @State private settingsDialog: string = '';
+  @State private settingsEditField: string = '';
+  @State private settingsEditValue: string = '';
   @State private themeDialogVisible: boolean = false;
   @State private languageDialogVisible: boolean = false;
   @State private themeExpanded: boolean = false;
@@ -333,6 +342,13 @@ struct Index {
   @State private themeRowBottom: number = 0;
   @State private languageRowBottom: number = 0;
   @State private iconColorRowBottom: number = 0;
+  @State private searchModeRowBottom: number = 0;
+  @State private langPrefRowBottom: number = 0;
+  @State private resultModeRowBottom: number = 0;
+  @State private engineRowBottom: number = 0;
+  @State private readerBgRowBottom: number = 0;
+  @State private maxResultsRowBottom: number = 0;
+  @State private maxPagesRowBottom: number = 0;
   @State private settingsStackTop: number = 0;
   @State private avoidStatusBarHeight: number = 0;
   @State private bottomSafeInset: number = 28;
@@ -373,6 +389,17 @@ struct Index {
   private searchFallbackDiscoveryAttempted: boolean = false;
 
   private returnToSearchResults(): void {
+    if (this.shelfBookOpen) {
+      this.shelfBookOpen = false;
+      this.shelfOpenSequence++;
+      this.detailGeneration++;
+      this.loadChapterGeneration++;
+      this.detailLoading = false;
+      this.readerPaginationLoading = false;
+      this.activeTab = 'shelf';
+      this.mode = this.results.length > 0 ? 'results' : 'home';
+      return;
+    }
     this.mode = 'results';
     this.activeTab = 'search';
   }
@@ -629,8 +656,12 @@ struct Index {
       console.error(`ComicReader avoidStatusBarHeight failed: ${JSON.stringify(e)}`);
     }
     console.info(`ComicReader avoidStatusBarHeight final=${this.avoidStatusBarHeight}`);
-    this.initPreferences().catch((e: Object) => console.error(`ComicReader initPreferences failed: ${JSON.stringify(e)}`));
-    this.loadRemoteCatalog().catch((e: Object) => console.error(`ComicReader loadRemoteCatalog failed: ${JSON.stringify(e)}`));
+    // The catalog endpoint is user-configurable.  Do not start the online
+    // check until its stored value has been restored, otherwise a cold start
+    // can silently query the former/default rules project.
+    this.initPreferences()
+      .then(() => this.loadRemoteCatalog())
+      .catch((e: Object) => console.error(`ComicReader initialization failed: ${JSON.stringify(e)}`));
   }
 
   aboutToDisappear(): void {
@@ -641,7 +672,6 @@ struct Index {
     if (this.webLoadingTimeoutId !== -1) clearTimeout(this.webLoadingTimeoutId);
     if (this.readerHintTimerId !== -1) clearTimeout(this.readerHintTimerId);
     if (this.focusTimerId !== -1) clearTimeout(this.focusTimerId);
-    if (this.shelfCategoryTimerId !== -1) clearTimeout(this.shelfCategoryTimerId);
     this.searchGeneration++;
   }
 
@@ -669,18 +699,28 @@ struct Index {
   }
 
   private applyCatalog(catalog: RemoteCatalog): void {
+    this.shelfCategoryItems.clear();
+    this.catalogByDetail.clear();
+    this.readableCatalogByTitle.clear();
+    for (const cat of CatalogService.getCategories(catalog)) {
+      for (const item of cat.items) {
+        for (const source of item.sources) {
+          if (!source.detailUrl) continue;
+          this.catalogByDetail.set(source.detailUrl, item);
+          const key = this.coverTitleKey(item.title);
+          const previous = this.readableCatalogByTitle.get(key);
+          if (!previous || (item.verifiedChapterCount ?? 0) > (previous.verifiedChapterCount ?? 0)) {
+            this.readableCatalogByTitle.set(key, item);
+          }
+        }
+      }
+    }
     this.remoteCatalog = catalog;
     this.catalogCategories = CatalogService.getCategories(catalog);
     this.catalogTotalItems = catalog.totalItems !== undefined ? catalog.totalItems : CatalogService.getAllItems(catalog).length;
-    if (this.catalogCategories.length === 0) {
-      this.selectedCatalogCategory = '';
-      this.catalogItems = [];
-      return;
-    }
     const selectedExists = this.catalogCategories.some((cat: CatalogCategory) =>
       cat.id === this.selectedCatalogCategory);
-    if (!selectedExists) this.selectedCatalogCategory = this.catalogCategories[0].id;
-    this.catalogItems = this.filteredCatalogItems(catalog, this.selectedCatalogCategory);
+    this.selectShelfCategory(selectedExists ? this.selectedCatalogCategory : (this.catalogCategories[0]?.id ?? ''));
   }
 
   private isChineseCatalogTitle(title: string): boolean {
@@ -705,17 +745,21 @@ struct Index {
   }
 
   private filteredCatalogItems(catalog: RemoteCatalog, categoryId: string): CatalogItem[] {
+    const key = this.appLanguage + ':' + categoryId;
+    const cached = this.shelfCategoryItems.get(key);
+    if (cached !== undefined) return cached;
     const items = CatalogService.getItemsForCategory(catalog, categoryId);
-    if (this.appLanguage === 'en') {
-      return items.filter((item: CatalogItem) => !this.isCatalogNavigationItem(item) && /[A-Za-z]/.test(item.title) &&
-        !/[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/.test(item.title));
-    }
-    return items.filter((item: CatalogItem) => !this.isCatalogNavigationItem(item) && this.isChineseCatalogTitle(item.title));
+    const filtered = this.appLanguage === 'en'
+      ? items.filter((item: CatalogItem) => !this.isCatalogNavigationItem(item) && /[A-Za-z]/.test(item.title) &&
+        !/[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/.test(item.title))
+      : items.filter((item: CatalogItem) => !this.isCatalogNavigationItem(item) && this.isChineseCatalogTitle(item.title));
+    this.shelfCategoryItems.set(key, filtered);
+    return filtered;
   }
 
   private refreshCatalogLanguageFilter(): void {
     if (this.remoteCatalog !== null && this.selectedCatalogCategory.length > 0) {
-      this.catalogItems = this.filteredCatalogItems(this.remoteCatalog, this.selectedCatalogCategory);
+      this.selectShelfCategory(this.selectedCatalogCategory);
     }
   }
 
@@ -731,13 +775,19 @@ struct Index {
     return this.catalogCategories[next].id;
   }
 
-  private shelfSwitchCategory(direction: number): void {
-    const nextId = this.shelfAdjacentCategory(direction);
-    if (nextId.length === 0) return;
-    this.selectedCatalogCategory = nextId;
-    if (this.remoteCatalog !== null) {
-      this.catalogItems = this.filteredCatalogItems(this.remoteCatalog, nextId);
-    }
+  private resetShelfSwipe(): void {
+    this.shelfDragCategory = '';
+    this.shelfAdjacentDir = 0;
+    this.shelfPanOffset = 0;
+  }
+
+  private selectShelfCategory(categoryId: string): void {
+    this.resetShelfSwipe();
+    const items = categoryId.length > 0 && this.remoteCatalog !== null
+      ? this.filteredCatalogItems(this.remoteCatalog, categoryId) : [];
+    this.shelfSource.updateData(items);
+    this.shelfItemCount = items.length;
+    this.selectedCatalogCategory = categoryId;
   }
 
   private loadCachedCatalog(): RemoteCatalog | null {
@@ -1116,17 +1166,22 @@ struct Index {
       return true;
     }
     if (this.mode === 'reader') {
+      this.shelfOpenSequence++;
+      this.loadChapterGeneration++;
+      this.readerPaginationLoading = false;
       this.applyReaderFullscreen(false);
       if (this.chapters.length > 0) {
         this.mode = 'chapters';
         this.scrollToCurrentChapter();
       }
+      else if (this.shelfBookOpen) { this.returnToSearchResults(); return true; }
       else if (this.results.length > 0) this.returnToSearchResults();
       else { this.stopSearch(); this.mode = 'home'; }
       this.activeTab = 'search';
       return true;
     }
     if (this.mode === 'chapters') {
+      if (this.shelfBookOpen) { this.returnToSearchResults(); return true; }
       if (this.results.length > 0) this.returnToSearchResults();
       else { this.stopSearch(); this.mode = 'home'; }
       this.activeTab = 'search';
@@ -1267,6 +1322,10 @@ struct Index {
       if (key === 'language_pref') return 'Language Pref';
       if (key === 'extra_terms') return 'Extra Terms';
       if (key === 'site_hint') return 'Site hint site:example.com';
+      if (key === 'default_manga') return 'manga';
+      if (key === 'not_set') return 'Not set';
+      if (key === 'cancel') return 'Cancel';
+      if (key === 'confirm') return 'OK';
       if (key === 'html_rules') return 'HTML Rules';
       if (key === 'remote_rules') return 'Remote Rules';
       if (key === 'built_in_rules') return 'Built-in Rules';
@@ -1433,6 +1492,10 @@ struct Index {
     if (key === 'language_pref') return '语言倾向';
     if (key === 'extra_terms') return '额外搜索词';
     if (key === 'site_hint') return '站点提示 site:example.com';
+    if (key === 'default_manga') return '漫画';
+    if (key === 'not_set') return '未设置';
+    if (key === 'cancel') return '取消';
+    if (key === 'confirm') return '确定';
     if (key === 'html_rules') return 'HTML规则源';
     if (key === 'remote_rules') return '远程规则';
     if (key === 'built_in_rules') return '内置规则';
@@ -1581,8 +1644,10 @@ struct Index {
     if (icon === 'ic_history' || icon === 'ic_clock') return '#AF52DE';
     if (icon === 'ic_settings' || icon === 'ic_tune') return '#34C759';
     if (icon === 'ic_refresh' || icon === 'ic_engine') return '#00C7BE';
-    if (icon === 'ic_rule' || icon === 'ic_code') return '#5856D6';
-    if (icon === 'ic_language' || icon === 'ic_filter') return '#F5C400';
+    if (icon === 'ic_rule') return '#5856D6';
+    if (icon === 'ic_code') return '#AF52DE';
+    if (icon === 'ic_language') return '#F5C400';
+    if (icon === 'ic_filter') return '#FF3B30';
     if (icon === 'ic_reader' || icon === 'ic_reading' || icon === 'ic_fullscreen') return '#FF2D92';
     if (icon === 'ic_layout') return '#34C759';
     if (icon === 'ic_moon') return '#00C7BE';
@@ -1599,6 +1664,14 @@ struct Index {
     if (icon === 'ic_align_left' || icon === 'ic_undo' || icon === 'ic_redo') return '#5856D6';
     if (icon === 'ic_stats_report') return '#AF52DE';
     if (icon === 'ic_arrow_down_circle' || icon === 'ic_nav_arrow_down' || icon === 'ic_close') return '#FF2D92';
+    if (icon === 'ic_theme') return '#FF9500';
+    if (icon === 'ic_edit') return '#FF9500';
+    if (icon === 'ic_chevron_down') return '#FF9500';
+    if (icon === 'ic_chevron_up') return '#FF2D92';
+    if (icon === 'ic_block') return '#34C759';
+    if (icon === 'ic_megaphone') return '#FF9500';
+    if (icon === 'ic_shield_check') return '#AF52DE';
+    if (icon === 'ic_shield') return '#34C759';
     return '#FF3B30';
   }
   private iconModeColor(mode: string): string {
@@ -2475,9 +2548,8 @@ struct Index {
       // The release pipeline already replayed every published chapter URL.
       // Prefer that exact manifest over parsing the site again with a generic
       // regex; this keeps device behaviour equivalent to the online audit.
-      const manifestItems = this.remoteCatalog !== null ? CatalogService.getAllItems(this.remoteCatalog) : this.catalogItems;
-      for (let catalogIndex = 0; catalogIndex < manifestItems.length; catalogIndex++) {
-        const sources = manifestItems[catalogIndex].sources;
+      if (matchingCatalogItem !== null) {
+        const sources = matchingCatalogItem.sources;
         for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex++) {
           const source = sources[sourceIndex];
           if (source.detailUrl !== url || !source.chapters || source.chapters.length === 0) continue;
@@ -2566,11 +2638,12 @@ struct Index {
           // must not turn a legitimate one-shot chapter into a request error.
         }
       }
+      if (this.detailGeneration !== gen) return;
       this.chapters = parsedChapters;
       if (parsedChapters.length === 0) {
         if (this.detailGeneration !== gen) return;
         if (await this.tryNextSearchCandidate()) return;
-        this.mode = 'results';
+        this.mode = this.shelfBookOpen ? 'chapters' : 'results';
         this.statusText = this.t('no_chapters');
         console.error('ComicReader no chapters matched: rule=' + rule.id + ', url=' + url +
           ', htmlLength=' + html.length);
@@ -2580,7 +2653,7 @@ struct Index {
     } catch (err) {
       if (this.detailGeneration !== gen) return;
       if (await this.tryNextSearchCandidate()) return;
-      this.mode = 'results';
+      this.mode = this.shelfBookOpen ? 'chapters' : 'results';
       this.statusText = this.t('chapter_failed');
       console.error('ComicReader detail request failed: rule=' + rule.id + ', url=' + url +
         ', error=' + JSON.stringify(err));
@@ -2626,6 +2699,7 @@ struct Index {
   private async fetchReaderImagesWithPagination(firstUrl: string, rule: ComicSourceRule,
     publishProgress: boolean = true): Promise<ReaderImageItem[]> {
     let pageUrl = firstUrl;
+    const generation = this.loadChapterGeneration;
     let allImages: ReaderImageItem[] = [];
     const visited: string[] = [];
     const rulePages = rule.maxReaderPages !== undefined && rule.maxReaderPages > 0 ? rule.maxReaderPages : 1;
@@ -2634,6 +2708,7 @@ struct Index {
       if (pageUrl.length === 0 || visited.indexOf(pageUrl) >= 0) break;
       visited.push(pageUrl);
       const html = await HttpClient.getText(pageUrl, rule.userAgent, rule.referer.length > 0 ? rule.referer : pageUrl);
+      if (generation !== this.loadChapterGeneration) return [];
       const pageImages = parseImages(html, rule, pageUrl);
       allImages = this.mergeReaderImages(allImages, pageImages);
       // Render each successfully parsed page immediately. Long chapters should
@@ -2743,18 +2818,12 @@ struct Index {
   }
 
   private catalogItemForSourceUrl(url: string): CatalogItem | null {
-    if (this.remoteCatalog === null) return null;
-    const items = CatalogService.getAllItems(this.remoteCatalog);
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].sources.some((source: CatalogSource) => source.detailUrl === url)) return items[i];
-    }
-    return null;
+    return this.catalogByDetail.get(url) ?? null;
   }
 
   private async tryNextCatalogSource(failedChapter: ChapterItem): Promise<boolean> {
     if (this.remoteCatalog === null || this.currentCatalogItemId.length === 0) return false;
-    const item = CatalogService.getAllItems(this.remoteCatalog)
-      .find((candidate: CatalogItem) => candidate.id === this.currentCatalogItemId);
+    const item = this.catalogByDetail.get(this.currentDetailUrl);
     if (!item) return false;
     const sources = this.catalogSourcesByChapterCount(item);
     for (let index = this.currentCatalogSourceIndex + 1; index < sources.length; index++) {
@@ -3399,11 +3468,7 @@ struct Index {
   }
 
   private catalogItemForExactTitle(title: string): CatalogItem | null {
-    if (this.remoteCatalog === null) return null;
-    const key = this.coverTitleKey(title);
-    const found = CatalogService.getAllItems(this.remoteCatalog)
-      .find((item: CatalogItem) => this.coverTitleKey(item.title) === key);
-    return found ? found : null;
+    return this.readableCatalogByTitle.get(this.coverTitleKey(title)) ?? null;
   }
 
   private async tryNextSearchCandidate(): Promise<boolean> {
@@ -3608,6 +3673,7 @@ struct Index {
   private async refreshBookCover(itemUrl: string): Promise<boolean> {
     let remoteCover = '';
     let bookTitle = '';
+    let coverSource = '';
     for (let i = 0; i < this.bookshelf.length; i++) {
       if (this.bookshelf[i].url === itemUrl) {
         bookTitle = this.bookshelf[i].title;
@@ -3629,22 +3695,38 @@ struct Index {
         }
       }
     }
+    if (bookTitle.length === 0) bookTitle = this.bookLongPressTitle;
+    if (remoteCover.length === 0) remoteCover = this.bookLongPressCover;
     const hasOnlineCover = /^https?:\/\//i.test(remoteCover);
     if (hasOnlineCover) {
-      this.statusText = this.isEn() ? 'Updating cover from online...' : '正在从在线更新封面…';
+      coverSource = this.isEn() ? 'cached' : '已有封面';
     } else {
-      this.statusText = this.isEn() ? 'Updating cover from local sources...' : '正在从本地校对更新封面…';
-    }
-    if (!hasOnlineCover) {
       if (bookTitle.length > 0) {
+        this.statusText = this.isEn() ? 'Searching cover from rules...' : '正在从规则搜索封面…';
         const fallbackCover = await this.builtinCoverForTitle(bookTitle, itemUrl);
         if (fallbackCover.length > 0) {
           remoteCover = fallbackCover;
+          coverSource = this.isEn() ? 'rules/engine' : '规则/搜索引擎';
+        }
+      }
+      if (!/^https?:\/\//i.test(remoteCover) && itemUrl.length > 0 && this.isLikelyDetailPage(itemUrl)) {
+        this.statusText = this.isEn() ? 'Fetching cover from detail page...' : '正在从详情页获取封面…';
+        try {
+          const rule = this.ruleForItemUrl(itemUrl, '');
+          const html = await HttpClient.getTextWithTimeout(itemUrl, rule.userAgent,
+            rule.referer.length > 0 ? rule.referer : itemUrl, 8000);
+          const detailCover = extractDetailCover(html, itemUrl);
+          if (detailCover.length > 0) {
+            remoteCover = detailCover;
+            coverSource = this.isEn() ? 'detail page' : '详情页';
+          }
+        } catch (e) {
+          console.error('ComicReader refreshBookCover detail page failed: ' + JSON.stringify(e));
         }
       }
     }
     if (!/^https?:\/\//i.test(remoteCover)) {
-      this.statusText = this.t('cover_no_source');
+      this.statusText = this.isEn() ? 'Cover not found from any source' : '未找到封面来源';
       return false;
     }
     const localPath = this.coverCacheDir + '/' + this.coverCacheName(remoteCover);
@@ -3653,7 +3735,7 @@ struct Index {
     } catch (ignored) {
     }
     await this.cacheBookshelfCover(itemUrl, remoteCover);
-    this.statusText = this.t('cover_update_success');
+    this.statusText = this.isEn() ? `Cover updated (${coverSource})` : `封面更新成功（来源：${coverSource}）`;
     return true;
   }
 
@@ -4048,6 +4130,7 @@ struct Index {
     this.editorCursorLine = 0;
     this.editorCol = 0;
     this.editorSelectedLine = 0;
+    this.editorScrollY = 0;
     this.editorLinksVisible = false;
     this.editorStatsVisible = false;
     this.editorColorPickerVisible = false;
@@ -4056,7 +4139,7 @@ struct Index {
     if (readOnly) this.editorLinesCache = this.ruleViewerText.split('\n');
     else this.editorLinesCache = this.customRuleText.split('\n');
     this.editorLineDataSource.updateData(this.editorLinesCache);
-    this.editorLineNumberWidth = Math.max(12, this.editorLinesCache.length.toString().length * 8);
+    this.editorLineNumberWidth = Math.max(20, this.editorLinesCache.length.toString().length * 10);
     const text = readOnly ? this.ruleViewerText : this.customRuleText;
     this.editorLanguage = this.detectLanguage(text);
     this.editorIsValid = true;
@@ -4166,7 +4249,7 @@ struct Index {
             this.catalogProgressPercent = total > 0 ? Math.min(100, Math.floor(received * 100 / total)) : 0;
             this.updateProgressPercent = this.catalogProgressPercent;
             this.updateProgressText = this.catalogProgressPercent + '% · ' + this.formatBytes(received) + ' / ' + this.formatBytes(total);
-          });
+          }, update.fallbackUrls);
         if (catalog.version === update.version) {
           this.catalogUpdateStatus = this.catalogStage('下载完成，正在校验并写入缓存…', 'Download complete. Validating and caching…');
           this.remoteCatalogItemCount = catalog.totalItems !== undefined ? catalog.totalItems : CatalogService.getAllItems(catalog).length;
@@ -4199,7 +4282,9 @@ struct Index {
     this.catalogCheckingOnline = true;
     this.catalogUpdateStatus = this.catalogStage('正在检查书架数据更新…', 'Checking shelf data updates…');
     try {
-      const update = await CatalogService.fetchCatalogUpdate();
+      // Keep the background shelf check on the same configured endpoint as
+      // the explicit Data Update action.
+      const update = await CatalogService.fetchCatalogUpdate(this.catalogUpdateUrl);
       if (CatalogService.isNewerVersion(update.version, this.remoteCatalog?.version)) {
         this.pendingCatalogVersion = update.version;
         this.pendingCatalogUrl = update.url;
@@ -4500,7 +4585,8 @@ struct Index {
       Column() {
         Column() {}.width('100%').height(this.contentTopInset())
         Blank().layoutWeight(1)
-        Image($r('app.media.internal_icon')).width(220).height(180).objectFit(ImageFit.Contain).margin({ bottom: 24 })
+        Image(this.isDark() ? $r('app.media.internal_icon') : $r('app.media.icon'))
+          .width(220).height(180).objectFit(ImageFit.Contain).margin({ bottom: 24 })
         Row() {
           Stack() {
             TextInput({ placeholder: this.t('search_placeholder'), text: this.queryText })
@@ -4584,7 +4670,17 @@ struct Index {
       color: item.url === this.lastOpenedSearchUrl ? this.colorfulValue('opened-' + item.url) : Color.Transparent })
     .borderRadius(16)
     .margin({ bottom: 10 })
-    .onClick(() => this.openSearchResult(item))
+    .onClick(() => { if (!this.isLongPressing) this.openSearchResult(item); })
+    .parallelGesture(LongPressGesture({ repeat: false, duration: 500 }).onAction((event: GestureEvent) => {
+      this.isLongPressing = true;
+      this.bookLongPressTitle = item.title;
+      this.bookLongPressUrl = item.url;
+      this.bookLongPressCover = item.cover;
+      this.bookLongPressIsFavorite = this.bookshelf.some((b: BookshelfItem) => b.url === item.url);
+      this.bookLongPressSourceName = item.sourceName;
+      this.setLongPressPosition(event.fingerList[0].globalX, event.fingerList[0].globalY);
+      this.bookLongPressVisible = true;
+    }))
   }
 
   @Builder
@@ -4606,7 +4702,17 @@ struct Index {
     .borderRadius(12)
     .clip(true)
     .margin({ bottom: 8, right: '2%' })
-    .onClick(() => this.openSearchResult(item))
+    .onClick(() => { if (!this.isLongPressing) this.openSearchResult(item); })
+    .parallelGesture(LongPressGesture({ repeat: false, duration: 500 }).onAction((event: GestureEvent) => {
+      this.isLongPressing = true;
+      this.bookLongPressTitle = item.title;
+      this.bookLongPressUrl = item.url;
+      this.bookLongPressCover = item.cover;
+      this.bookLongPressIsFavorite = this.bookshelf.some((b: BookshelfItem) => b.url === item.url);
+      this.bookLongPressSourceName = item.sourceName;
+      this.setLongPressPosition(event.fingerList[0].globalX, event.fingerList[0].globalY);
+      this.bookLongPressVisible = true;
+    }))
   }
 
   @Builder
@@ -4781,7 +4887,7 @@ struct Index {
               }.width('100%').padding({ bottom: 2 })
             }
           }
-          if (this.chapters.length === 0) {
+          if (this.chapters.length === 0 && !this.detailLoading) {
             ListItem() {
               Text(this.t('no_chapters')).fontSize(14).fontColor(this.secondaryText())
                 .width('100%').padding(12).backgroundColor(this.cardBg()).borderRadius(10)
@@ -4940,7 +5046,7 @@ struct Index {
               .linearGradient({ angle: 145, colors: this.readerControlGradient() })
               .border({ width: 1, color: this.borderSubtle() })
               .shadow({ radius: 8, color: '#28000000', offsetY: 3 })
-              .onClick(() => { this.applyReaderFullscreen(false); this.mode = this.chapters.length > 0 ? 'chapters' : 'results'; })
+              .onClick(() => { this.onBackPress(); })
             Text(this.displayChapterTitle.length > 0 ? this.displayChapterTitle : (this.currentChapterTitle.length > 0 ? this.currentChapterTitle : this.currentTitle))
               .fontSize(16).fontWeight(FontWeight.Bold).fontColor(this.primaryText()).layoutWeight(1)
               .margin({ left: 10, right: 10 }).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -5024,7 +5130,7 @@ struct Index {
         .colorFilter(createStrokeIconColorFilter(this.iconColor(icon)))
     }
     .width('100%')
-    .height(56)
+    .height(50)
     .border(showTopBorder ? { width: { top: 1 }, color: this.borderSubtle() } : { width: 0 })
   }
 
@@ -5043,7 +5149,7 @@ struct Index {
         .onChange(onChange)
     }
     .width('100%')
-    .height(56)
+    .height(50)
     .border(showTopBorder ? { width: { top: 1 }, color: this.borderSubtle() } : { width: 0 })
   }
 
@@ -5201,11 +5307,127 @@ struct Index {
               })
           }.width('100%').padding({ left: 18, right: 18 }).backgroundColor(this.cardBg()).borderRadius(18)
 
-          this.SectionLabel(this.t('app_settings'))
+          this.SectionLabel(this.t('search_menu'))
           Column({ space: 0 }) {
-            Column() { this.LinkRow('ic_search', this.t('search_menu'), this.searchModeDisplay() + ' · ' + this.selectedEngine().name, false) }.onClick(() => { this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; this.settingsDialog = 'search'; })
-            Column() { this.LinkRow('ic_reading', this.t('display_reading'), this.t('reading_settings'), true) }.onClick(() => { this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; this.settingsDialog = 'reader'; })
-            Column() { this.LinkRow('ic_rule', this.t('rule_settings'), this.remoteRuleCount + this.t('rules_unit'), true) }.onClick(() => { this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; this.settingsDialog = 'rules'; })
+            Column() {
+              Row({ space: 12 }) {
+                Stack() { Image($rawfile('ic_search.svg')).width(20).height(20).colorFilter(createStrokeIconColorFilter(this.iconColor('ic_search'))) }.width(34).height(34)
+                Text(this.t('search_mode')).fontSize(16).fontColor(this.primaryText()).layoutWeight(1)
+                Text(this.searchModeDisplay()).fontSize(13).fontColor(this.secondaryText())
+                Image($rawfile(this.dlgSearchModeExpanded ? 'ic_chevron_up.svg' : 'ic_chevron_down.svg')).width(16).height(16).colorFilter(createStrokeIconColorFilter(this.secondaryText()))
+              }.width('100%').height(50)
+              .onClick(() => { this.dlgSearchModeExpanded = !this.dlgSearchModeExpanded; this.dlgLangExpanded = false; this.dlgEngineExpanded = false; this.dlgResultModeExpanded = false; this.dlgReaderBgExpanded = false; this.dlgMaxResultsExpanded = false; this.dlgMaxPagesExpanded = false; this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; })
+              .onAreaChange((_old: Area, newArea: Area) => { this.searchModeRowBottom = Number(newArea.globalPosition.y) + Number(newArea.height); })
+            }
+            Column() {
+              Row({ space: 12 }) {
+                Stack() { Image($rawfile('ic_language.svg')).width(20).height(20).colorFilter(createStrokeIconColorFilter(this.iconColor('ic_language'))) }.width(34).height(34)
+                Text(this.t('language_pref')).fontSize(16).fontColor(this.primaryText()).layoutWeight(1)
+                Text(this.languageModeDisplay()).fontSize(13).fontColor(this.secondaryText())
+                Image($rawfile(this.dlgLangExpanded ? 'ic_chevron_up.svg' : 'ic_chevron_down.svg')).width(16).height(16).colorFilter(createStrokeIconColorFilter(this.secondaryText()))
+              }.width('100%').height(50).border({ width: { top: 1 }, color: this.borderSubtle() })
+              .onClick(() => { this.dlgLangExpanded = !this.dlgLangExpanded; this.dlgSearchModeExpanded = false; this.dlgEngineExpanded = false; this.dlgResultModeExpanded = false; this.dlgReaderBgExpanded = false; this.dlgMaxResultsExpanded = false; this.dlgMaxPagesExpanded = false; this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; })
+              .onAreaChange((_old: Area, newArea: Area) => { this.langPrefRowBottom = Number(newArea.globalPosition.y) + Number(newArea.height); })
+            }
+            Column() {
+              Row({ space: 12 }) {
+                Stack() { Image($rawfile('ic_filter.svg')).width(20).height(20).colorFilter(createStrokeIconColorFilter(this.iconColor('ic_filter'))) }.width(34).height(34)
+                Text('结果筛选').fontSize(16).fontColor(this.primaryText()).layoutWeight(1)
+                Text(this.searchResultModeDisplay()).fontSize(13).fontColor(this.secondaryText())
+                Image($rawfile(this.dlgResultModeExpanded ? 'ic_chevron_up.svg' : 'ic_chevron_down.svg')).width(16).height(16).colorFilter(createStrokeIconColorFilter(this.secondaryText()))
+              }.width('100%').height(50).border({ width: { top: 1 }, color: this.borderSubtle() })
+              .onClick(() => { this.dlgResultModeExpanded = !this.dlgResultModeExpanded; this.dlgSearchModeExpanded = false; this.dlgLangExpanded = false; this.dlgEngineExpanded = false; this.dlgReaderBgExpanded = false; this.dlgMaxResultsExpanded = false; this.dlgMaxPagesExpanded = false; this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; })
+              .onAreaChange((_old: Area, newArea: Area) => { this.resultModeRowBottom = Number(newArea.globalPosition.y) + Number(newArea.height); })
+            }
+            Column() {
+              Row({ space: 12 }) {
+                Stack() { Image($rawfile('ic_engine.svg')).width(20).height(20).colorFilter(createStrokeIconColorFilter(this.iconColor('ic_engine'))) }.width(34).height(34)
+                Text(this.t('search_engine')).fontSize(16).fontColor(this.primaryText()).layoutWeight(1)
+                Text(this.selectedEngine().name).fontSize(13).fontColor(this.secondaryText())
+                Image($rawfile(this.dlgEngineExpanded ? 'ic_chevron_up.svg' : 'ic_chevron_down.svg')).width(16).height(16).colorFilter(createStrokeIconColorFilter(this.secondaryText()))
+              }.width('100%').height(50).border({ width: { top: 1 }, color: this.borderSubtle() })
+              .onClick(() => { this.dlgEngineExpanded = !this.dlgEngineExpanded; this.dlgSearchModeExpanded = false; this.dlgLangExpanded = false; this.dlgResultModeExpanded = false; this.dlgReaderBgExpanded = false; this.dlgMaxResultsExpanded = false; this.dlgMaxPagesExpanded = false; this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; })
+              .onAreaChange((_old: Area, newArea: Area) => { this.engineRowBottom = Number(newArea.globalPosition.y) + Number(newArea.height); })
+            }
+            if (this.selectedEngine().requiresKey) {
+              Column({ space: 8 }) {
+                Row() {
+                  Image($rawfile('ic_key.svg')).width(18).height(18).colorFilter(createStrokeIconColorFilter(this.iconColor('ic_key'))).margin({ right: 6 })
+                  Text(this.t('api_config')).fontSize(14).fontWeight(FontWeight.Bold).fontColor(this.colorfulAccent('api-config-label')).layoutWeight(1)
+                }.width('100%')
+                if (this.selectedEngine().engineType === 'brave-api') {
+                  TextInput({ placeholder: this.t('api_key_hint'), text: this.braveApiKey })
+                    .height(42).fontColor(this.primaryText()).placeholderColor(this.secondaryText())
+                    .backgroundColor(this.inputBg()).borderRadius(12).padding({ left: 10, right: 10 })
+                    .type(InputType.Password)
+                    .onChange((value: string) => { this.braveApiKey = value; this.persistData(); })
+                }
+                if (this.selectedEngine().engineType === 'google-cse-api') {
+                  TextInput({ placeholder: this.t('api_key_hint'), text: this.googleApiKey })
+                    .height(42).fontColor(this.primaryText()).placeholderColor(this.secondaryText())
+                    .backgroundColor(this.inputBg()).borderRadius(12).padding({ left: 10, right: 10 })
+                    .type(InputType.Password)
+                    .onChange((value: string) => { this.googleApiKey = value; this.persistData(); })
+                  TextInput({ placeholder: this.t('google_cx_hint'), text: this.googleCx })
+                    .height(42).fontColor(this.primaryText()).placeholderColor(this.secondaryText())
+                    .backgroundColor(this.inputBg()).borderRadius(12).padding({ left: 10, right: 10 })
+                    .onChange((value: string) => { this.googleCx = value; this.persistData(); })
+                }
+              }.width('100%').padding({ left: 14, right: 14, top: 8, bottom: 8 }).borderRadius(12).backgroundColor(this.inputBg())
+            }
+            Column() { this.ToggleSettingRow('ic_code', this.t('html_rules'), this.enableHtmlRules, true, (isOn: boolean) => { this.enableHtmlRules = isOn; this.persistData(); }) }
+            Column() { this.LinkRow('ic_edit', this.t('extra_terms'), this.extraSearchTerms || this.t('default_manga'), true) }.onClick(() => { this.settingsEditField = 'extra_terms'; this.settingsEditValue = this.extraSearchTerms; })
+            Column() { this.LinkRow('ic_link', this.t('site_hint'), this.siteHint || this.t('not_set'), true) }.onClick(() => { this.settingsEditField = 'site_hint'; this.settingsEditValue = this.siteHint; })
+          }.width('100%').padding({ left: 18, right: 18 }).backgroundColor(this.cardBg()).borderRadius(18)
+
+          this.SectionLabel(this.t('reading_settings'))
+          Column({ space: 0 }) {
+            Column() { this.ToggleSettingRow('ic_eye', this.t('auto_cover'), this.autoCoverEnabled, false, (isOn: boolean) => { this.autoCoverEnabled = isOn; this.persistData(); }) }
+            Column() { this.ToggleSettingRow('ic_layout', this.t('show_page_num'), this.showImageIndex, true, (isOn: boolean) => { this.showImageIndex = isOn; this.persistData(); }) }
+            Column() { this.ToggleSettingRow('ic_chevron_down', this.t('reader_auto_load_next'), this.readerAutoLoadNext, true, (isOn: boolean) => { this.readerAutoLoadNext = isOn; this.persistData(); }) }
+            Column() { this.ToggleSettingRow('ic_chevron_up', this.t('reader_auto_load_prev'), this.readerAutoLoadPrev, true, (isOn: boolean) => { this.readerAutoLoadPrev = isOn; this.persistData(); }) }
+            Column() {
+              Row({ space: 12 }) {
+                Stack() { Image($rawfile('ic_moon.svg')).width(20).height(20).colorFilter(createStrokeIconColorFilter(this.iconColor('ic_moon'))) }.width(34).height(34)
+                Text(this.t('reading_bg')).fontSize(16).fontColor(this.primaryText()).layoutWeight(1)
+                Text(this.readerDarkMode ? this.t('dark_color') : this.t('light_color')).fontSize(13).fontColor(this.secondaryText())
+                Image($rawfile(this.dlgReaderBgExpanded ? 'ic_chevron_up.svg' : 'ic_chevron_down.svg')).width(16).height(16).colorFilter(createStrokeIconColorFilter(this.secondaryText()))
+              }.width('100%').height(50).border({ width: { top: 1 }, color: this.borderSubtle() })
+              .onClick(() => { this.dlgReaderBgExpanded = !this.dlgReaderBgExpanded; this.dlgMaxResultsExpanded = false; this.dlgMaxPagesExpanded = false; this.dlgSearchModeExpanded = false; this.dlgLangExpanded = false; this.dlgEngineExpanded = false; this.dlgResultModeExpanded = false; this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; })
+              .onAreaChange((_old: Area, newArea: Area) => { this.readerBgRowBottom = Number(newArea.globalPosition.y) + Number(newArea.height); })
+            }
+            Column() {
+              Row({ space: 12 }) {
+                Stack() { Image($rawfile('ic_stats_report.svg')).width(20).height(20).colorFilter(createStrokeIconColorFilter(this.iconColor('ic_stats_report'))) }.width(34).height(34)
+                Text(this.t('max_results')).fontSize(16).fontColor(this.primaryText()).layoutWeight(1)
+                Text(this.maxSearchResults + this.t('items_unit')).fontSize(13).fontColor(this.secondaryText())
+                Image($rawfile(this.dlgMaxResultsExpanded ? 'ic_chevron_up.svg' : 'ic_chevron_down.svg')).width(16).height(16).colorFilter(createStrokeIconColorFilter(this.secondaryText()))
+              }.width('100%').height(50).border({ width: { top: 1 }, color: this.borderSubtle() })
+              .onClick(() => { this.dlgMaxResultsExpanded = !this.dlgMaxResultsExpanded; this.dlgReaderBgExpanded = false; this.dlgMaxPagesExpanded = false; this.dlgSearchModeExpanded = false; this.dlgLangExpanded = false; this.dlgEngineExpanded = false; this.dlgResultModeExpanded = false; this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; })
+              .onAreaChange((_old: Area, newArea: Area) => { this.maxResultsRowBottom = Number(newArea.globalPosition.y) + Number(newArea.height); })
+            }
+            Column() {
+              Row({ space: 12 }) {
+                Stack() { Image($rawfile('ic_book.svg')).width(20).height(20).colorFilter(createStrokeIconColorFilter(this.iconColor('ic_book'))) }.width(34).height(34)
+                Text(this.t('chapter_pages')).fontSize(16).fontColor(this.primaryText()).layoutWeight(1)
+                Text(this.maxReaderPages + this.t('pages_unit')).fontSize(13).fontColor(this.secondaryText())
+                Image($rawfile(this.dlgMaxPagesExpanded ? 'ic_chevron_up.svg' : 'ic_chevron_down.svg')).width(16).height(16).colorFilter(createStrokeIconColorFilter(this.secondaryText()))
+              }.width('100%').height(50).border({ width: { top: 1 }, color: this.borderSubtle() })
+              .onClick(() => { this.dlgMaxPagesExpanded = !this.dlgMaxPagesExpanded; this.dlgReaderBgExpanded = false; this.dlgMaxResultsExpanded = false; this.dlgSearchModeExpanded = false; this.dlgLangExpanded = false; this.dlgEngineExpanded = false; this.dlgResultModeExpanded = false; this.themeExpanded = false; this.languageExpanded = false; this.iconColorExpanded = false; })
+              .onAreaChange((_old: Area, newArea: Area) => { this.maxPagesRowBottom = Number(newArea.globalPosition.y) + Number(newArea.height); })
+            }
+          }.width('100%').padding({ left: 18, right: 18 }).backgroundColor(this.cardBg()).borderRadius(18)
+
+          this.SectionLabel(this.t('rule_settings'))
+          Column({ space: 0 }) {
+            Column() { this.LinkRow('ic_rule', this.t('built_in_rules'), (VERIFIED_DOMAIN_COUNT + PUBLIC_ACCESS_DOMAIN_COUNT) + this.t('rules_unit'), false) }.onClick(() => { this.editorMode = 'advanced'; this.editorEditable = false; this.ruleViewerTitle = this.t('built_in_rules'); this.ruleViewerText = this.buildBuiltinRulesSummary(); this.openEditorFullscreen(this.ruleViewerTitle, true); })
+            Column() { this.LinkRow('ic_code', this.t('advanced_rules'), this.advancedRules.length + this.t('rules_unit'), true) }.onClick(() => { this.editorMode = 'advanced'; this.editorEditable = true; this.ruleViewerTitle = this.t('advanced_rules'); this.customRuleText = JSON.stringify(this.advancedRules, null, 2); this.openEditorFullscreen(this.ruleViewerTitle, false); })
+            Column() { this.LinkRow('ic_globe', this.t('remote_rules'), this.onlineRules.length + this.t('rules_unit'), true) }.onClick(() => { this.editorMode = 'advanced'; this.editorEditable = false; this.ruleViewerTitle = this.t('remote_rules'); this.ruleViewerText = JSON.stringify(this.onlineRules, null, 2); this.openEditorFullscreen(this.ruleViewerTitle, true); })
+            Column() { this.LinkRow('ic_block', '屏蔽域名', searchFilterConfig.blockedDomains.length + '条', true) }.onClick(() => { this.editorMode = 'filter_domains'; this.editorEditable = true; this.customRuleText = searchFilterConfig.blockedDomains.join('\n'); this.openEditorFullscreen('屏蔽域名（每行一个）', false); })
+            Column() { this.LinkRow('ic_filter', '屏蔽词', searchFilterConfig.blockedWords.length + '条', true) }.onClick(() => { this.editorMode = 'filter_words'; this.editorEditable = true; this.customRuleText = searchFilterConfig.blockedWords.join('\n'); this.openEditorFullscreen('屏蔽词（每行一个）', false); })
+            Column() { this.LinkRow('ic_megaphone', '噪音标题词', searchFilterConfig.noiseTitleWords.length + '条', true) }.onClick(() => { this.editorMode = 'filter_noise'; this.editorEditable = true; this.customRuleText = searchFilterConfig.noiseTitleWords.join('\n'); this.openEditorFullscreen('噪音标题词（每行一个）', false); })
+            Column() { this.LinkRow('ic_shield_check', '官方漫画白名单', searchFilterConfig.officialComicDomains.length + '条', true) }.onClick(() => { this.editorMode = 'filter_official'; this.editorEditable = true; this.customRuleText = searchFilterConfig.officialComicDomains.join('\n'); this.openEditorFullscreen('官方漫画白名单（每行一个，URL子串匹配，命中即跳过域名屏蔽）', false); })
+            Column() { this.LinkRow('ic_shield', '首选漫画域名', searchFilterConfig.preferredComicDomains.length + '条', true) }.onClick(() => { this.editorMode = 'filter_preferred'; this.editorEditable = true; this.customRuleText = searchFilterConfig.preferredComicDomains.join('\n'); this.openEditorFullscreen('首选漫画域名（每行一个，host子串匹配，命中即豁免屏蔽词）', false); })
           }.width('100%').padding({ left: 18, right: 18 }).backgroundColor(this.cardBg()).borderRadius(18)
 
           this.SectionLabel(this.t('data_update'))
@@ -5304,7 +5526,56 @@ struct Index {
         .position({ x: '63%', y: this.iconColorRowBottom - this.settingsStackTop + 4 })
         .zIndex(9999)
       }
+      if (this.dlgSearchModeExpanded) {
+        Column({ space: 0 }) {
+          this.SelectOptionRow(this.t('mixed'), this.searchMode === 'mixed', false, () => { this.searchMode = 'mixed'; this.persistData(); this.dlgSearchModeExpanded = false; })
+          this.SelectOptionRow(this.t('engine_only'), this.searchMode === 'engine_only', true, () => { this.searchMode = 'engine_only'; this.persistData(); this.dlgSearchModeExpanded = false; })
+          this.SelectOptionRow(this.t('api_only'), this.searchMode === 'api_only', true, () => { this.searchMode = 'api_only'; this.persistData(); this.dlgSearchModeExpanded = false; })
+        }.width('35%').backgroundColor(this.cardBg()).borderRadius(12).border({ width: 1, color: this.isDark() ? '#33FFFFFF' : '#33000000' }).shadow({ radius: 8, color: '#10000000', offsetX: 0, offsetY: 2 }).position({ x: '63%', y: this.searchModeRowBottom - this.settingsStackTop + 4 }).zIndex(9999)
+      }
+      if (this.dlgLangExpanded) {
+        Column({ space: 0 }) {
+          this.SelectOptionRow(this.t('chinese'), this.languageMode === 'chinese', false, () => { this.languageMode = 'chinese'; this.persistData(); this.dlgLangExpanded = false; })
+          this.SelectOptionRow(this.t('english'), this.languageMode === 'english', true, () => { this.languageMode = 'english'; this.persistData(); this.dlgLangExpanded = false; })
+          this.SelectOptionRow(this.t('auto'), this.languageMode === 'auto', true, () => { this.languageMode = 'auto'; this.persistData(); this.dlgLangExpanded = false; })
+        }.width('35%').backgroundColor(this.cardBg()).borderRadius(12).border({ width: 1, color: this.isDark() ? '#33FFFFFF' : '#33000000' }).shadow({ radius: 8, color: '#10000000', offsetX: 0, offsetY: 2 }).position({ x: '63%', y: this.langPrefRowBottom - this.settingsStackTop + 4 }).zIndex(9999)
+      }
+      if (this.dlgResultModeExpanded) {
+        Column({ space: 0 }) {
+          this.SelectOptionRow('规则筛选', this.searchResultMode === 'rule_filter', false, () => { this.searchResultMode = 'rule_filter'; setSearchResultFilterMode('rule_filter'); this.persistData(); this.dlgResultModeExpanded = false; })
+          this.SelectOptionRow('浏览器', this.searchResultMode === 'browser', true, () => { this.searchResultMode = 'browser'; setSearchResultFilterMode('browser'); this.persistData(); this.dlgResultModeExpanded = false; })
+        }.width('35%').backgroundColor(this.cardBg()).borderRadius(12).border({ width: 1, color: this.isDark() ? '#33FFFFFF' : '#33000000' }).shadow({ radius: 8, color: '#10000000', offsetX: 0, offsetY: 2 }).position({ x: '63%', y: this.resultModeRowBottom - this.settingsStackTop + 4 }).zIndex(9999)
+      }
+      if (this.dlgEngineExpanded) {
+        Scroll() {
+          Column({ space: 0 }) {
+            ForEach(this.searchEngines, (engine: SearchEngineConfig, index: number) => {
+              this.SelectOptionRow(engine.name, this.selectedEngineIndex === index, index > 0, () => { this.selectedEngineIndex = index; this.persistData(); this.dlgEngineExpanded = false; })
+            }, (engine: SearchEngineConfig) => engine.id)
+          }
+        }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).scrollBarColor(this.scrollBarColor()).scrollBarWidth(6).constraintSize({ maxHeight: 300 }).width('35%').backgroundColor(this.cardBg()).borderRadius(12).border({ width: 1, color: this.isDark() ? '#33FFFFFF' : '#33000000' }).shadow({ radius: 8, color: '#10000000', offsetX: 0, offsetY: 2 }).position({ x: '63%', y: this.engineRowBottom - this.settingsStackTop + 4 }).zIndex(9999)
+      }
+      if (this.dlgReaderBgExpanded) {
+        Column({ space: 0 }) {
+          this.SelectOptionRow(this.t('dark_color'), this.readerDarkMode, false, () => { this.readerDarkMode = true; this.persistData(); this.dlgReaderBgExpanded = false; })
+          this.SelectOptionRow(this.t('light_color'), !this.readerDarkMode, true, () => { this.readerDarkMode = false; this.persistData(); this.dlgReaderBgExpanded = false; })
+        }.width('35%').backgroundColor(this.cardBg()).borderRadius(12).border({ width: 1, color: this.isDark() ? '#33FFFFFF' : '#33000000' }).shadow({ radius: 8, color: '#10000000', offsetX: 0, offsetY: 2 }).position({ x: '63%', y: this.readerBgRowBottom - this.settingsStackTop + 4 }).zIndex(9999)
+      }
+      if (this.dlgMaxResultsExpanded) {
+        Column({ space: 0 }) {
+          this.SelectOptionRow('40' + this.t('items_unit'), this.maxSearchResults === 40, false, () => { this.maxSearchResults = 40; this.persistData(); this.dlgMaxResultsExpanded = false; })
+          this.SelectOptionRow('80' + this.t('items_unit'), this.maxSearchResults === 80, true, () => { this.maxSearchResults = 80; this.persistData(); this.dlgMaxResultsExpanded = false; })
+          this.SelectOptionRow('160' + this.t('items_unit'), this.maxSearchResults === 160, true, () => { this.maxSearchResults = 160; this.persistData(); this.dlgMaxResultsExpanded = false; })
+        }.width('35%').backgroundColor(this.cardBg()).borderRadius(12).border({ width: 1, color: this.isDark() ? '#33FFFFFF' : '#33000000' }).shadow({ radius: 8, color: '#10000000', offsetX: 0, offsetY: 2 }).position({ x: '63%', y: this.maxResultsRowBottom - this.settingsStackTop + 4 }).zIndex(9999)
+      }
+      if (this.dlgMaxPagesExpanded) {
+        Column({ space: 0 }) {
+          this.SelectOptionRow('30' + this.t('pages_unit'), this.maxReaderPages === 30, false, () => { this.maxReaderPages = 30; this.persistData(); this.dlgMaxPagesExpanded = false; })
+          this.SelectOptionRow('50' + this.t('pages_unit'), this.maxReaderPages === 50, true, () => { this.maxReaderPages = 50; this.persistData(); this.dlgMaxPagesExpanded = false; })
+        }.width('35%').backgroundColor(this.cardBg()).borderRadius(12).border({ width: 1, color: this.isDark() ? '#33FFFFFF' : '#33000000' }).shadow({ radius: 8, color: '#10000000', offsetX: 0, offsetY: 2 }).position({ x: '63%', y: this.maxPagesRowBottom - this.settingsStackTop + 4 }).zIndex(9999)
+      }
       if (this.settingsDialog.length > 0) this.SettingsDialog()
+      if (this.settingsEditField.length > 0) this.SettingsEditDialog()
       if (this.updateDialogVisible) this.UpdateDialog()
       if (this.urlEditTarget.length > 0) this.UrlEditDialog()
     }.layoutWeight(1).backgroundColor(this.appBg())
@@ -5442,7 +5713,6 @@ struct Index {
               .borderRadius(12)
               .backgroundColor(this.inputBg())
             }
-            Column() { this.DialogToggleRow('ic_engine', this.t('search_engine'), this.enableSearchEngines, true, (isOn: boolean) => { this.enableSearchEngines = isOn; this.persistData(); }) }
             Column() { this.DialogToggleRow('ic_code', this.t('html_rules'), this.enableHtmlRules, true, (isOn: boolean) => { this.enableHtmlRules = isOn; this.persistData(); }) }
             TextInput({ placeholder: this.t('extra_terms'), text: this.extraSearchTerms }).height(42).fontColor(this.primaryText()).placeholderColor(this.secondaryText()).backgroundColor(this.inputBg()).borderRadius(12).padding({ left: 10, right: 10 }).onChange((value: string) => { this.extraSearchTerms = value; })
             TextInput({ placeholder: this.t('site_hint'), text: this.siteHint }).height(42).fontColor(this.primaryText()).placeholderColor(this.secondaryText()).backgroundColor(this.inputBg()).borderRadius(12).padding({ left: 10, right: 10 }).onChange((value: string) => { this.siteHint = value; })
@@ -5504,8 +5774,8 @@ struct Index {
                 this.editorMode = 'advanced';
                 this.editorEditable = true;
                 this.ruleViewerTitle = this.t('advanced_rules');
-                this.ruleViewerText = JSON.stringify(this.advancedRules, null, 2);
-                this.openEditorFullscreen(this.ruleViewerTitle, true);
+                this.customRuleText = JSON.stringify(this.advancedRules, null, 2);
+                this.openEditorFullscreen(this.ruleViewerTitle, false);
               })
               Column() { this.DialogLinkRow('ic_globe', this.t('remote_rules'), this.onlineRules.length + this.t('rules_unit'), true) }.onClick(() => {
                 this.editorMode = 'advanced';
@@ -5514,7 +5784,6 @@ struct Index {
                 this.ruleViewerText = JSON.stringify(this.onlineRules, null, 2);
                 this.openEditorFullscreen(this.ruleViewerTitle, true);
               })
-              Column() { this.DialogLinkRow('ic_check_circle', this.t('cover_accuracy'), this.coverAccuracyIndex === null ? '0' : this.coverAccuracyIndex.count.toString(), true) }.onClick(() => this.updateCoverAccuracy())
               Column() { this.DialogLinkRow('ic_block', '屏蔽域名', searchFilterConfig.blockedDomains.length + '条', true) }.onClick(() => {
                 this.editorMode = 'filter_domains'; this.editorEditable = true;
                 this.customRuleText = searchFilterConfig.blockedDomains.join('\n');
@@ -5695,6 +5964,43 @@ struct Index {
         this.settingsDialog = '';
       }
     })
+  }
+
+  @Builder
+  private SettingsEditDialog() {
+    Column() {
+      Column({ space: 16 }) {
+        Row() {
+          Text(this.settingsEditField === 'extra_terms' ? this.t('extra_terms') : this.t('site_hint'))
+            .fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.primaryText()).layoutWeight(1)
+          Image($rawfile('ic_close.svg')).width(20).height(20)
+            .colorFilter(createStrokeIconColorFilter(this.iconColor('ic_close')))
+            .onClick(() => { this.settingsEditField = ''; })
+        }.width('100%')
+        TextInput({ text: this.settingsEditValue })
+          .height(48).fontColor(this.primaryText()).placeholderColor(this.secondaryText())
+          .backgroundColor(this.inputBg()).borderRadius(12).padding({ left: 12, right: 12 })
+          .onChange((value: string) => { this.settingsEditValue = value; })
+        Row({ space: 12 }) {
+          Button(this.t('cancel'))
+            .height(42).layoutWeight(1).fontSize(15)
+            .fontColor(this.primaryText()).backgroundColor(this.inputBg()).borderRadius(12)
+            .onClick(() => { this.settingsEditField = ''; })
+          Button(this.t('confirm'))
+            .height(42).layoutWeight(1).fontSize(15)
+            .fontColor('#FFFFFF').backgroundColor(this.colorfulAccent('settings-edit-confirm')).borderRadius(12)
+            .onClick(() => {
+              if (this.settingsEditField === 'extra_terms') { this.extraSearchTerms = this.settingsEditValue; }
+              else if (this.settingsEditField === 'site_hint') { this.siteHint = this.settingsEditValue; }
+              this.persistData();
+              this.settingsEditField = '';
+            })
+        }.width('100%')
+      }.width('80%').padding(20).backgroundColor(this.cardBg()).borderRadius(16)
+      .shadow({ radius: 20, color: '#18000000', offsetX: 0, offsetY: 4 })
+    }.width('100%').height('100%').backgroundColor(this.dialogOverlay())
+    .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+    .onClick(() => { this.settingsEditField = ''; })
   }
 
   @Builder
@@ -5900,40 +6206,12 @@ struct Index {
     .backgroundColor(this.cardBg())
     .borderRadius(14)
     .margin({ bottom: 10 })
-    .onClick(() => {
-      if (!this.isLongPressing) {
-        const source = this.preferredCatalogSource(item);
-        if (source?.detailUrl) {
-          const cover = source.coverUrl ? source.coverUrl : this.catalogItemCover(item);
-          const shelfMatch = this.bookshelf.find((b: BookshelfItem) => b.url === source!.detailUrl ||
-            (b.title === item.title && b.lastChapterUrl.length > 0));
-          if (shelfMatch && shelfMatch.lastChapterUrl.length > 0) {
-            this.openBookUnified(shelfMatch.url, shelfMatch.title, shelfMatch.sourceId, cover,
-              shelfMatch.lastChapterUrl, shelfMatch.lastChapterTitle);
-            return;
-          }
-          const histMatch = this.history.find((h: ReadingHistoryItem) =>
-            (h.detailUrl !== undefined && h.detailUrl.length > 0 && h.detailUrl === source!.detailUrl) ||
-            (h.title === item.title && h.url.length > 0));
-          if (histMatch && histMatch.detailUrl !== undefined && histMatch.detailUrl.length > 0 &&
-            histMatch.detailUrl !== histMatch.url) {
-            this.openBookUnified(histMatch.detailUrl!, histMatch.title, histMatch.sourceId, cover,
-              histMatch.url, histMatch.chapterTitle);
-            return;
-          }
-          this.currentCover = cover;
-          this.loadDetail(source.detailUrl, item.title, this.findRuleByUrl(source.detailUrl));
-        } else if (source?.searchUrl) {
-          this.queryText = item.title;
-          this.activeTab = 'search';
-          this.startSearch();
-        }
-      }
-    })
+    .onClick(() => { if (!this.isLongPressing) this.openShelfBook(item); })
     .parallelGesture(LongPressGesture({ repeat: false, duration: 500 }).onAction((event: GestureEvent) => {
       this.isLongPressing = true;
       this.bookLongPressTitle = item.title;
-      this.bookLongPressUrl = '';
+      const lpSource = this.preferredCatalogSource(item);
+      this.bookLongPressUrl = lpSource?.detailUrl ?? '';
       this.bookLongPressCover = this.catalogItemCover(item);
       this.bookLongPressIsFavorite = this.bookshelf.some((b: BookshelfItem) => b.title === item.title);
       this.bookLongPressSourceName = item.sources.length > 0 ? (item.sources[0].domain ?? '') : '';
@@ -5957,45 +6235,17 @@ struct Index {
 
       Text(item.title).fontSize(12).fontColor(this.colorfulValue(item.id)).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%').padding({ left: 6, right: 6, top: 6, bottom: 6 })
     }
-    .width('31%')
+    .width('96%')
     .backgroundColor(this.cardBg())
     .borderRadius(12)
     .clip(true)
-    .margin({ bottom: 8, right: '2%' })
-    .onClick(() => {
-      if (!this.isLongPressing) {
-        const source = this.preferredCatalogSource(item);
-        if (source?.detailUrl) {
-          const cover = source.coverUrl ? source.coverUrl : this.catalogItemCover(item);
-          const shelfMatch = this.bookshelf.find((b: BookshelfItem) => b.url === source!.detailUrl ||
-            (b.title === item.title && b.lastChapterUrl.length > 0));
-          if (shelfMatch && shelfMatch.lastChapterUrl.length > 0) {
-            this.openBookUnified(shelfMatch.url, shelfMatch.title, shelfMatch.sourceId, cover,
-              shelfMatch.lastChapterUrl, shelfMatch.lastChapterTitle);
-            return;
-          }
-          const histMatch = this.history.find((h: ReadingHistoryItem) =>
-            (h.detailUrl !== undefined && h.detailUrl.length > 0 && h.detailUrl === source!.detailUrl) ||
-            (h.title === item.title && h.url.length > 0));
-          if (histMatch && histMatch.detailUrl !== undefined && histMatch.detailUrl.length > 0 &&
-            histMatch.detailUrl !== histMatch.url) {
-            this.openBookUnified(histMatch.detailUrl!, histMatch.title, histMatch.sourceId, cover,
-              histMatch.url, histMatch.chapterTitle);
-            return;
-          }
-          this.currentCover = cover;
-          this.loadDetail(source.detailUrl, item.title, this.findRuleByUrl(source.detailUrl));
-        } else if (source?.searchUrl) {
-          this.queryText = item.title;
-          this.activeTab = 'search';
-          this.startSearch();
-        }
-      }
-    })
+    .margin({ bottom: 8 })
+    .onClick(() => { if (!this.isLongPressing) this.openShelfBook(item); })
     .parallelGesture(LongPressGesture({ repeat: false, duration: 500 }).onAction((event: GestureEvent) => {
       this.isLongPressing = true;
       this.bookLongPressTitle = item.title;
-      this.bookLongPressUrl = '';
+      const lpSource2 = this.preferredCatalogSource(item);
+      this.bookLongPressUrl = lpSource2?.detailUrl ?? '';
       this.bookLongPressCover = this.catalogItemCover(item);
       this.bookLongPressIsFavorite = this.bookshelf.some((b: BookshelfItem) => b.title === item.title);
       this.bookLongPressSourceName = item.sources.length > 0 ? (item.sources[0].domain ?? '') : '';
@@ -6005,143 +6255,190 @@ struct Index {
   }
 
   @Builder
-  private ShelfPage() {
-    Scroll() {
-      Column() {
-        Column() {}.width('100%').height(this.compactContentTopInset())
-
-        if (this.showDebugInfo) {
-          Row() {
-            Text('Catalog: ' + (this.remoteCatalog !== null ? 'loaded' : 'null')).fontSize(10).fontColor(this.colorfulValue('debug-Catalog'))
-            Text('Categories: ' + this.catalogCategories.length).fontSize(10).fontColor(this.colorfulValue('debug-Categories')).margin({ left: 8 })
-            Text('Items: ' + this.catalogItems.length).fontSize(10).fontColor(this.colorfulValue('debug-CatalogItems')).margin({ left: 8 })
-            Text('Bookshelf: ' + this.bookshelf.length).fontSize(10).fontColor(this.colorfulValue('debug-Bookshelf')).margin({ left: 8 })
-            Text('CoverCache: ' + this.coverCacheDir).fontSize(10).fontColor(this.colorfulValue('debug-CoverCache')).margin({ left: 8 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          }.width('100%').padding({ left: 14, right: 14, top: 2, bottom: 2 })
+  private ShelfCards(source: LazyArrayDataSource<CatalogItem>) {
+    List() {
+      LazyForEach(source, (item: CatalogItem) => {
+        ListItem() {
+          if (this.shelfDisplayMode === 'grid') {
+            this.CatalogItemCard(item)
+          } else {
+            this.CatalogListCard(item)
+          }
         }
-        if (this.catalogLoading) {
-          Column() {
-            LoadingProgress().width(24).height(24).color(this.colorfulAccent('loading-catalog'))
-            Text(this.catalogUpdateStatus.length > 0 ? this.catalogUpdateStatus : (this.t('catalog_loading') ?? '加载目录中...')).fontSize(14).fontColor(this.secondaryText()).margin({ top: 8 })
-          }.width('100%').height(200).justifyContent(FlexAlign.Center)
-        } else if (this.catalogCategories.length > 0) {
-          if (this.selectedCatalogCategory.length > 0 && this.catalogItems.length > 0) {
-            Stack() {
-              Column() {
-                if (this.shelfDisplayMode === 'grid') {
-                  Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-                    ForEach(this.catalogItems, (item: CatalogItem) => {
-                      this.CatalogItemCard(item)
-                    }, (item: CatalogItem) => item.id)
-                  }
-                  .width('100%')
-                  .padding({ left: 10, right: 10, top: 4, bottom: 14 })
-                } else {
-                  Column() {
-                    ForEach(this.catalogItems, (item: CatalogItem) => {
-                      this.CatalogListCard(item)
-                    }, (item: CatalogItem) => item.id)
-                  }.width('100%').padding({ left: 4, right: 4, top: 4 })
-                }
-              }
-              .width('100%')
-              .translate({ x: this.shelfPanOffset })
+      }, (item: CatalogItem) => item.id)
+    }
+    .lanes(this.shelfDisplayMode === 'grid' ? 3 : 1)
+    .cachedCount(2)
+    .width('100%').height('100%')
+    .padding({ left: 12, right: 12 })
+    .contentStartOffset(this.compactContentTopInset())
+    .contentEndOffset(this.contentBottomInset())
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+    .scrollBar(BarState.Auto).scrollBarColor(this.scrollBarColor()).scrollBarWidth(6)
+  }
 
-              if (this.shelfAdjacentDir !== 0 && this.shelfAdjacentItems.length > 0) {
-                Column() {
-                  if (this.shelfDisplayMode === 'grid') {
-                    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-                      ForEach(this.shelfAdjacentItems, (item: CatalogItem) => {
-                        this.CatalogItemCard(item)
-                      }, (item: CatalogItem) => item.id)
-                    }
-                    .width('100%')
-                    .padding({ left: 10, right: 10, top: 4, bottom: 14 })
-                  } else {
-                    Column() {
-                      ForEach(this.shelfAdjacentItems, (item: CatalogItem) => {
-                        this.CatalogListCard(item)
-                      }, (item: CatalogItem) => item.id)
-                    }.width('100%').padding({ left: 4, right: 4, top: 4 })
-                  }
-                }
-                .width('100%')
-                .translate({ x: this.shelfAdjacentDir * this.shelfViewportWidth + this.shelfPanOffset })
+  @Builder
+  private ShelfPage() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.shelfItemCount > 0) {
+        Stack({ alignContent: Alignment.TopStart }) {
+          ForEach([this.selectedCatalogCategory + ':' + (this.remoteCatalog?.version ?? '')], (categoryKey: string) => {
+            Column() { this.ShelfCards(this.shelfSource) }
+              .width('100%').height('100%').translate({ x: this.shelfPanOffset })
+          }, (categoryKey: string) => categoryKey)
+          if (this.shelfAdjacentDir !== 0) {
+            Column() { this.ShelfCards(this.shelfPreviewSource) }
+              .width('100%').height('100%')
+              .translate({ x: this.shelfAdjacentDir * this.shelfViewportWidth + this.shelfPanOffset })
+          }
+        }
+        .width('100%').height('100%')
+        .parallelGesture(PanGesture({ direction: PanDirection.Horizontal, distance: 8 })
+          .onActionStart(() => {
+            this.resetShelfSwipe();
+            this.shelfDragCategory = this.selectedCatalogCategory;
+          })
+          .onActionUpdate((event: PanGestureEvent) => {
+            if (this.shelfDragCategory !== this.selectedCatalogCategory) return;
+            const dir = event.offsetX < -5 ? 1 : (event.offsetX > 5 ? -1 : 0);
+            if (dir !== this.shelfAdjacentDir) {
+              const next = dir === 0 ? '' : this.shelfAdjacentCategory(dir);
+              if (next.length > 0 && this.remoteCatalog !== null) {
+                this.shelfPreviewSource.updateData(this.filteredCatalogItems(this.remoteCatalog, next));
+                this.shelfAdjacentDir = dir;
+              } else {
+                this.shelfAdjacentDir = 0;
               }
             }
-            .width('100%')
-            .alignContent(Alignment.TopStart)
-            .parallelGesture(PanGesture({ direction: PanDirection.Horizontal, distance: 8 })
-              .onActionStart(() => {
-                this.shelfPanStartX = this.shelfPanOffset;
-                this.shelfIsPanning = true;
-                this.shelfAdjacentDir = 0;
-                this.shelfAdjacentItems = [];
-              })
-              .onActionUpdate((event: PanGestureEvent) => {
-                this.shelfPanOffset = this.shelfPanStartX + event.offsetX;
-                if (this.shelfAdjacentDir === 0 && Math.abs(event.offsetX) > 5) {
-                  const dir = event.offsetX < 0 ? 1 : -1;
-                  const adjacentId = this.shelfAdjacentCategory(dir);
-                  if (adjacentId.length > 0 && this.remoteCatalog !== null) {
-                    this.shelfAdjacentDir = dir;
-                    this.shelfAdjacentItems = this.filteredCatalogItems(this.remoteCatalog, adjacentId);
-                  }
-                }
-              })
-              .onActionEnd(() => {
-                this.shelfIsPanning = false;
-                const threshold = this.shelfViewportWidth / 3;
-                if (this.shelfPanOffset < -threshold && this.shelfAdjacentDir === 1) {
-                  animateTo({ duration: 250, curve: Curve.EaseInOut }, () => {
-                    this.shelfPanOffset = -this.shelfViewportWidth;
-                  });
-                  this.shelfCategoryTimerId = setTimeout(() => {
-                    this.shelfSwitchCategory(1);
-                    this.shelfPanOffset = 0;
-                    this.shelfAdjacentItems = [];
-                    this.shelfAdjacentDir = 0;
-                  }, 300);
-                } else if (this.shelfPanOffset > threshold && this.shelfAdjacentDir === -1) {
-                  animateTo({ duration: 250, curve: Curve.EaseInOut }, () => {
-                    this.shelfPanOffset = this.shelfViewportWidth;
-                  });
-                  this.shelfCategoryTimerId = setTimeout(() => {
-                    this.shelfSwitchCategory(-1);
-                    this.shelfPanOffset = 0;
-                    this.shelfAdjacentItems = [];
-                    this.shelfAdjacentDir = 0;
-                  }, 300);
-                } else {
-                  animateTo({ duration: 200, curve: Curve.EaseOut }, () => {
-                    this.shelfPanOffset = 0;
-                  });
-                  this.shelfAdjacentItems = [];
-                  this.shelfAdjacentDir = 0;
-                }
-              })
-            )
-          } else {
-            Column() {
-              Text(this.t('select_category') ?? '选择分类浏览漫画').fontSize(14).fontColor(this.secondaryText()).margin({ top: 40 })
-            }.width('100%').justifyContent(FlexAlign.Center)
-          }
-        } else {
-          Text(this.t('shelf_empty') ?? '暂无目录数据').fontSize(14).fontColor(this.secondaryText()).width('100%').padding(14).backgroundColor(this.cardBg()).borderRadius(16)
-        }
-        Blank().height(this.contentBottomInset())
-      }.width('100%').constraintSize({ minHeight: '100%' }).padding({ left: 10, right: 10 }).alignItems(HorizontalAlign.Start)
+            this.shelfPanOffset = this.shelfAdjacentDir === 0 ? 0 : event.offsetX;
+          })
+          .onActionEnd(() => {
+            const next = this.shelfAdjacentDir !== 0 && this.shelfDragCategory === this.selectedCatalogCategory &&
+              Math.abs(this.shelfPanOffset) > this.shelfViewportWidth / 3 ? this.shelfAdjacentCategory(this.shelfAdjacentDir) : '';
+            if (next.length > 0) this.selectShelfCategory(next);
+            else this.resetShelfSwipe();
+          })
+          .onActionCancel(() => this.resetShelfSwipe())
+        )
+      } else {
+        Scroll() {
+          Column() {
+            if (this.catalogLoading) {
+              LoadingProgress().width(24).height(24)
+              Text(this.catalogUpdateStatus).fontSize(14).fontColor(this.secondaryText())
+            } else {
+              Text(this.t(this.catalogCategories.length > 0 ? 'select_category' : 'shelf_empty'))
+                .fontSize(14).fontColor(this.secondaryText())
+            }
+          }.width('100%').padding({ top: this.compactContentTopInset() + 16 })
+        }.width('100%').height('100%').edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      }
+      if (this.showDebugInfo) {
+        Row() {
+          Text('Catalog: ' + (this.remoteCatalog !== null ? 'loaded' : 'null')).fontSize(10).fontColor(this.colorfulValue('debug-Catalog'))
+          Text('Categories: ' + this.catalogCategories.length).fontSize(10).fontColor(this.colorfulValue('debug-Categories')).margin({ left: 8 })
+          Text('Items: ' + this.shelfItemCount).fontSize(10).fontColor(this.colorfulValue('debug-CatalogItems')).margin({ left: 8 })
+          Text('Bookshelf: ' + this.bookshelf.length).fontSize(10).fontColor(this.colorfulValue('debug-Bookshelf')).margin({ left: 8 })
+          Text('CoverCache: ' + this.coverCacheDir).fontSize(10).fontColor(this.colorfulValue('debug-CoverCache')).margin({ left: 8 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        }.width('100%').padding({ left: 14, right: 14, top: 2, bottom: 2 }).margin({ top: this.compactContentTopInset() - 12 }).hitTestBehavior(HitTestMode.None)
+      }
     }
-    .layoutWeight(1)
-    .scrollable(ScrollDirection.Vertical)
-    .scrollBar(BarState.Auto)
-    .scrollBarColor(this.scrollBarColor()).scrollBarWidth(6)
-    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-    .backgroundColor(this.appBg())
+    .width('100%').height('100%').clip(true).backgroundColor(this.appBg())
     .onAreaChange((_oldValue: Area, newValue: Area) => {
       const width = Number(newValue.width);
       if (width > 0) this.shelfViewportWidth = width;
     })
+  }
+
+  private async readShelfSource(item: CatalogItem, detailUrl: string, cover: string,
+    savedUrl: string, sequence: number): Promise<boolean> {
+    this.currentCover = cover;
+    await this.loadDetail(detailUrl, item.title, this.findRuleByUrl(detailUrl));
+    if (sequence !== this.shelfOpenSequence) return false;
+    if (this.chapters.length === 0) return this.mode === 'reader' && this.images.length > 0;
+    const saved = this.chapters.find((chapter: ChapterItem) => chapter.url === savedUrl);
+    const first = this.chapters.find((chapter: ChapterItem) => /^(?:阅读|开始阅读)第[一1][话章]$/.test(chapter.title));
+    const chapter = saved ?? first ?? this.chaptersInReadingOrder()[0];
+    await this.loadChapter(chapter, this.findRule(chapter.sourceId));
+    return this.mode === 'reader' && this.images.length > 0;
+  }
+
+  private async readMatchingShelfResults(item: CatalogItem, results: SearchResultItem[], tried: Set<string>,
+    savedUrl: string, sequence: number): Promise<boolean> {
+    const key = this.searchTitleKey(item.title);
+    for (const result of results) {
+      if (sequence !== this.shelfOpenSequence) return false;
+      if (result.isChapter || !this.isLikelyDetailPage(result.url) || tried.has(result.url) ||
+        this.searchTitleKey(result.title) !== key || this.isUrlBlocked(result.url)) continue;
+      tried.add(result.url);
+      if (await this.readShelfSource(item, result.url, result.cover, savedUrl, sequence)) return true;
+    }
+    return false;
+  }
+
+  private async openShelfBook(item: CatalogItem): Promise<void> {
+    const sequence = ++this.shelfOpenSequence;
+    this.shelfBookOpen = true;
+    this.searchFallbackCandidates = [];
+    this.searchFallbackIndex = -1;
+    this.currentTitle = item.title;
+    this.currentUrl = '';
+    this.currentDetailUrl = '';
+    this.currentCover = this.catalogItemCover(item);
+    this.chapters = [];
+    this.images = [];
+    this.detailLoading = true;
+    this.detailReceivedBytes = 0;
+    this.detailTotalBytes = 0;
+    this.activeTab = 'search';
+    this.mode = 'chapters';
+    const recent = this.history.find((h: ReadingHistoryItem) => h.title === item.title && !!h.detailUrl);
+    const favorite = this.bookshelf.find((b: BookshelfItem) => b.title === item.title);
+    const savedUrl = recent?.url ?? favorite?.lastChapterUrl ?? '';
+    const tried = new Set<string>();
+    try {
+      const savedDetail = recent?.detailUrl ?? favorite?.url ?? '';
+      if (savedDetail.length > 0) {
+        tried.add(savedDetail);
+        if (await this.readShelfSource(item, savedDetail, recent?.cover ?? favorite?.cover ?? '', savedUrl, sequence)) return;
+      }
+      const indexed = this.catalogItemForExactTitle(item.title);
+      const sources = this.catalogSourcesByChapterCount(item);
+      if (indexed && indexed !== item) sources.push(...this.catalogSourcesByChapterCount(indexed));
+      for (const source of sources) {
+        if (sequence !== this.shelfOpenSequence) return;
+        if (!source.detailUrl || tried.has(source.detailUrl)) continue;
+        tried.add(source.detailUrl);
+        if (await this.readShelfSource(item, source.detailUrl, source.coverUrl ?? '', savedUrl, sequence)) return;
+      }
+
+      // online-search:// is an index identifier. Resolve the exact title here
+      // without changing the user's search query, results or search history.
+      if (sequence !== this.shelfOpenSequence) return;
+      this.detailLoading = true;
+      this.statusText = this.isEn() ? 'Finding a reading source for ' + item.title : '正在为《' + item.title + '》匹配阅读来源';
+      const rules = this.rules.filter((rule: ComicSourceRule) =>
+        rule.searchMethod === 'get' && rule.searchUrl.includes('{keyword}') && !this.isUrlBlocked(rule.homepage));
+      for (let i = 0; i < rules.length; i += 4) {
+        const batch = await Promise.all(rules.slice(i, i + 4)
+          .map((rule: ComicSourceRule) => this.fetchHtmlRuleResults(rule, item.title)));
+        for (const matches of batch) {
+          if (sequence !== this.shelfOpenSequence) return;
+          if (await this.readMatchingShelfResults(item, matches, tried, savedUrl, sequence)) return;
+        }
+      }
+      if (sequence !== this.shelfOpenSequence) return;
+      const matches = await this.discoverFallbackCandidates(item.title);
+      if (await this.readMatchingShelfResults(item, matches, tried, savedUrl, sequence)) return;
+    } finally {
+      if (sequence === this.shelfOpenSequence) {
+        this.detailLoading = false;
+        if (this.mode !== 'reader' && this.chapters.length === 0) {
+          this.returnToSearchResults();
+          this.statusText = this.isEn() ? 'No readable source found for ' + item.title : '暂未找到《' + item.title + '》的可读来源';
+        }
+      }
+    }
   }
 
   private catalogItemCover(item: CatalogItem): string {
@@ -6175,8 +6472,9 @@ struct Index {
   private setLongPressPosition(globalX: number, globalY: number): void {
     const menuWidth = 180;
     const menuHeight = 280;
-    const screenWidth = 1320;
-    const screenHeight = 2856;
+    const d = display.getDefaultDisplaySync();
+    const screenWidth = px2vp(d.width);
+    const screenHeight = px2vp(d.height);
     const margin = 8;
     let x = globalX;
     let y = globalY;
@@ -6766,79 +7064,88 @@ struct Index {
       .width('100%').height('100%')
       .alignContent(Alignment.Start)
     } else {
-      Row() {
-        Column() {
-          ForEach(this.editorLinesCache, (line: string, index: number) => {
-            Text((index + 1).toString())
-              .fontSize(13).fontFamily('monospace').lineHeight(20)
-              .fontColor(index === this.editorCursorLine ? this.editorThemeCache.text : this.editorThemeCache.lineNumber)
+      Stack() {
+        List() {
+          ListItem() {
+            Row() {
+              Text() {
+                ForEach(this.editorLinesCache, (line: string, index: number) => {
+                  Span((index + 1).toString() + (index < this.editorLinesCache.length - 1 ? '\n' : ''))
+                    .fontSize(13).fontFamily('monospace')
+                    .fontColor(index === this.editorCursorLine ? this.editorThemeCache.text : this.editorThemeCache.lineNumber)
+                }, (line: string, index: number) => 'ln_' + index)
+              }
               .width(this.editorLineNumberWidth)
+              .height(Math.max(20, this.editorLinesCache.length * 20))
+              .lineHeight(20)
               .textAlign(TextAlign.End)
-              .height(20)
-              .onClick(() => {
-                this.editorCursorLine = index;
-                this.editorSelectedLine = index;
-              })
-          }, (line: string, index: number) => 'ln_' + index)
+              .padding({ right: 4, top: 0, bottom: 0 })
+              .backgroundColor(this.editorThemeCache.background)
+
+              TextArea({ text: this.editorReadOnly ? this.ruleViewerText : this.customRuleText })
+                .fontSize(13).fontFamily('monospace')
+                .lineHeight(20)
+                .fontColor(this.editorThemeCache.text)
+                .backgroundColor(this.editorThemeCache.background)
+                .caretStyle({ color: this.editorThemeCache.keyword })
+                .layoutWeight(1)
+                .height(Math.max(20, this.editorLinesCache.length * 20))
+                .padding({ left: 6, top: 0, bottom: 0, right: 0 })
+                .borderWidth(0)
+                .focusOnTouch(false)
+                .enableKeyboardOnFocus(true)
+                .defaultFocus(false)
+                .id('customRuleTextArea')
+                .onFocus(() => {
+                  if (this.editorToolBarVisible) {
+                    this.editorToolBarHiddenByKeyboard = true;
+                    this.editorToolBarVisible = false;
+                  }
+                })
+                .onBlur(() => {
+                  if (this.editorToolBarHiddenByKeyboard) {
+                    this.editorToolBarHiddenByKeyboard = false;
+                    this.editorToolBarVisible = true;
+                  }
+                })
+                .onChange((value: string) => {
+                  if (value !== this.customRuleText) {
+                    this.editorPushUndo();
+                    this.customRuleText = value;
+                    this.editorValidate();
+                    this.editorLinesCache = value.split('\n');
+                    this.editorLineDataSource.updateData(this.editorLinesCache);
+                    this.editorLineNumberWidth = Math.max(20, this.editorLinesCache.length.toString().length * 10);
+                  }
+                })
+                .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+                  const pos = selectionStart;
+                  const before = this.customRuleText.substring(0, pos);
+                  const lines = before.split('\n');
+                  this.editorCursorLine = lines.length - 1;
+                  this.editorCol = lines[lines.length - 1].length;
+                  this.editorSelectedLine = this.editorCursorLine;
+                })
+            }
+            .width('100%')
+          }
         }
-        .width(this.editorLineNumberWidth + 8)
-        .height('100%')
-        .padding({ top: this.avoidStatusBarHeight + 40, bottom: this.editorToolBarVisible ? 60 : 0 })
+        .width('100%').height('100%')
+        .scrollBar(BarState.Auto)
+        .scrollBarColor(this.scrollBarColor()).scrollBarWidth(6)
         .backgroundColor(this.editorThemeCache.background)
-        .translate({ y: this.editorScrollY })
+        .contentStartOffset(this.avoidStatusBarHeight + 40)
+        .contentEndOffset(this.editorToolBarVisible ? 60 : 0)
 
         Column() {}
           .width(1)
           .height('100%')
+          .position({ x: this.editorLineNumberWidth + 4, y: 0 })
           .backgroundColor(this.editorThemeCache.nullColor)
-
-        TextArea({ text: this.customRuleText })
-          .fontSize(13).fontFamily('monospace')
-          .lineHeight(20)
-          .fontColor(this.editorThemeCache.text)
-          .backgroundColor(this.editorThemeCache.background)
-          .caretStyle({ color: this.editorThemeCache.keyword })
-          .layoutWeight(1).height('100%')
-          .padding({ top: this.avoidStatusBarHeight + 40, bottom: this.editorToolBarVisible ? 60 : 0, left: 4 })
-          .focusOnTouch(false)
-          .enableKeyboardOnFocus(true)
-          .defaultFocus(false)
-          .id('customRuleTextArea')
-          .onFocus(() => {
-            if (this.editorToolBarVisible) {
-              this.editorToolBarHiddenByKeyboard = true;
-              this.editorToolBarVisible = false;
-            }
-          })
-          .onBlur(() => {
-            if (this.editorToolBarHiddenByKeyboard) {
-              this.editorToolBarHiddenByKeyboard = false;
-              this.editorToolBarVisible = true;
-            }
-          })
-          .onChange((value: string) => {
-            if (value !== this.customRuleText) {
-              this.editorPushUndo();
-              this.customRuleText = value;
-              this.editorValidate();
-              this.editorLinesCache = value.split('\n');
-              this.editorLineDataSource.updateData(this.editorLinesCache);
-              this.editorLineNumberWidth = Math.max(12, this.editorLinesCache.length.toString().length * 8);
-            }
-          })
-          .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
-            const pos = selectionStart;
-            const before = this.customRuleText.substring(0, pos);
-            const lines = before.split('\n');
-            this.editorCursorLine = lines.length - 1;
-            this.editorCol = lines[lines.length - 1].length;
-            this.editorSelectedLine = this.editorCursorLine;
-          })
-          .onContentScroll((totalOffsetX: number, totalOffsetY: number) => {
-            this.editorScrollY = -totalOffsetY;
-          })
+          .hitTestBehavior(HitTestMode.None)
       }
       .width('100%').height('100%')
+      .alignContent(Alignment.TopStart)
     }
   }
 
@@ -7323,13 +7630,7 @@ struct Index {
                   .borderRadius(16)
                   .border({ width: 1, color: this.selectedCatalogCategory === cat.id ? this.colorfulValue(cat.id) : this.borderSubtle() })
                   .onClick(() => {
-                    if (this.selectedCatalogCategory === cat.id) {
-                      this.selectedCatalogCategory = '';
-                      this.catalogItems = [];
-                    } else {
-                      this.selectedCatalogCategory = cat.id;
-                      this.catalogItems = this.filteredCatalogItems(this.remoteCatalog!, cat.id);
-                    }
+                    this.selectShelfCategory(this.selectedCatalogCategory === cat.id ? '' : cat.id);
                   })
               }, (cat: CatalogCategory) => cat.id)
             }

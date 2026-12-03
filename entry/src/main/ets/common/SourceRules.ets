@@ -325,6 +325,21 @@ export function isTop20AuditedPublicReadableDomain(url: string): boolean {
 
 export const SEARCHABLE_COMIC_SOURCES: ComicSourceRule[] = [
   {
+    id: 'search_dongman',
+    name: '咚漫',
+    description: '匹配站内作品卡片与公开章节。',
+    homepage: 'https://www.dongmanmanhua.cn',
+    searchUrl: 'https://www.dongmanmanhua.cn/search?keyword={keyword}',
+    searchMethod: 'get',
+    searchItemRegex: '<a\\b[^>]*href=["\'](/episodeList\\?titleNo=\\d+)["\'][^>]*>\\s*<img[^>]+src=["\']([^"\']+)["\'][^>]*>[\\s\\S]{0,400}?class="subj">([^<]+)<',
+    searchUrlGroups: [1], searchCoverGroups: [2], searchTitleGroups: [3],
+    searchResultIsChapter: false, searchFilterByKeyword: true,
+    detailChapterRegex: 'href=["\']([^"\']+/viewer\\?title_no=\\d+(?:&amp;|&)episode_no=\\d+)["\'][^>]*>\\s*(?:(阅读第一话)|<span class="thmb">\\s*<img[^>]+alt="([^"]+)")',
+    detailChapterUrlGroups: [1], detailChapterTitleGroups: [2, 3], detailChapterFilter: false,
+    readerImageRegex: '<img\\b(?=[^>]*class="[^"]*\\b_images\\b)[^>]*data-url="([^"]+)"',
+    readerImageGroups: [1], userAgent: COMMON_USER_AGENT, referer: 'https://www.dongmanmanhua.cn/'
+  },
+  {
     id: 'search_manhuagui',
     name: '漫画柜站内搜索',
     description: '漫画柜 manhuagui.com 站内搜索，直接在站点搜索页提取漫画链接。',

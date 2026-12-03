@@ -4,6 +4,28 @@ import { isValidPublicRule } from './RuleValidator';
 
 export const DEFAULT_REMOTE_RULE_URL: string = 'https://raw.githubusercontent.com/liyan-lucky/ComicReader_Rules/main/generated/update_manifest.json';
 
+// GitHub Raw is the canonical origin, but mobile carriers and hotel Wi-Fi can
+// intermittently block or stall it.  The two jsDelivr edge hostnames are
+// deterministic mirrors of the same public GitHub path and are only used
+// after the canonical URL fails.
+export function getRemoteUrlCandidates(url: string): string[] {
+  const source = url.trim();
+  const result: string[] = [source];
+  const rawPrefix = 'https://raw.githubusercontent.com/';
+  if (!source.toLowerCase().startsWith(rawPrefix)) return result;
+  const parts = source.substring(rawPrefix.length).split('/');
+  if (parts.length < 4 || parts[0].length === 0 || parts[1].length === 0 || parts[2].length === 0) {
+    return result;
+  }
+  const owner = parts[0];
+  const repo = parts[1];
+  const revision = parts[2];
+  const filePath = parts.slice(3).join('/');
+  result.push('https://fastly.jsdelivr.net/gh/' + owner + '/' + repo + '@' + revision + '/' + filePath);
+  result.push('https://gcore.jsdelivr.net/gh/' + owner + '/' + repo + '@' + revision + '/' + filePath);
+  return result;
+}
+
 const EXPECTED_RULE_SCHEMA: string = 'womh_comic_rules_index_v1';
 const EXPECTED_MANIFEST_SCHEMA: string = 'comic_reader_update_manifest_v1';
 // The generated zh-Hans index currently contains roughly one thousand audited
@@ -60,12 +82,30 @@ function isTrustedManifest(parsed: UpdateManifest): boolean {
 }
 
 export class RemoteRuleService {
+  private static async fetchTextWithFallback(url: string, userAgent: string, referer: string,
+    readTimeout: number, onProgress?: (received: number, total: number) => void): Promise<string> {
+    const candidates = getRemoteUrlCandidates(url);
+    let lastError: Error | null = null;
+    for (let i = 0; i < candidates.length; i++) {
+      try {
+        if (onProgress) {
+          return await HttpClient.getTextWithProgressTimeout(candidates[i], userAgent, referer, onProgress, readTimeout);
+        }
+        return await HttpClient.getTextWithTimeout(candidates[i], userAgent, referer, readTimeout);
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    throw lastError === null ? new Error('All remote update endpoints failed') : lastError;
+  }
+
   static async fetchRemoteRules(url: string,
     onProgress?: (received: number, total: number) => void): Promise<ComicSourceRule[]> {
     if (!isSafeRemoteRuleUrl(url)) {
       throw new Error('Remote rule URL must use HTTPS');
     }
-    const text = await HttpClient.getText(url, 'Mozilla/5.0 HarmonyOS ComicReader RemoteRules/1.0', 'https://github.com/');
+    const text = await RemoteRuleService.fetchTextWithFallback(url,
+      'Mozilla/5.0 HarmonyOS ComicReader RemoteRules/1.0', 'https://github.com/', 30000);
     const parsed = JSON.parse(text) as RemoteRuleIndex | UpdateManifest;
 
     if (isTrustedManifest(parsed as UpdateManifest)) {
@@ -89,10 +129,8 @@ export class RemoteRuleService {
     if (!isSafeRemoteRuleUrl(rulesUrl)) {
       throw new Error('Rules URL must use HTTPS');
     }
-    const text = onProgress
-      ? await HttpClient.getTextWithProgressTimeout(rulesUrl,
-          'Mozilla/5.0 HarmonyOS ComicReader RemoteRules/1.0', 'https://github.com/', onProgress, 60000)
-      : await HttpClient.getText(rulesUrl, 'Mozilla/5.0 HarmonyOS ComicReader RemoteRules/1.0', 'https://github.com/');
+    const text = await RemoteRuleService.fetchTextWithFallback(rulesUrl,
+      'Mozilla/5.0 HarmonyOS ComicReader RemoteRules/1.0', 'https://github.com/', 60000, onProgress);
     const parsed = JSON.parse(text) as RemoteRuleIndex;
     if (!isTrustedIndex(parsed)) {
       throw new Error('Invalid remote rule index');
@@ -114,15 +152,15 @@ export class RemoteRuleService {
 
   static async fetchCoverAccuracyIndex(manifestUrl: string): Promise<CoverAccuracyIndex> {
     if (!isSafeRemoteRuleUrl(manifestUrl)) throw new Error('Manifest URL must use HTTPS');
-    const manifestText = await HttpClient.getText(manifestUrl,
-      'Mozilla/5.0 HarmonyOS ComicReader CoverAudit/1.0', 'https://github.com/');
+    const manifestText = await RemoteRuleService.fetchTextWithFallback(manifestUrl,
+      'Mozilla/5.0 HarmonyOS ComicReader CoverAudit/1.0', 'https://github.com/', 30000);
     const manifest = JSON.parse(manifestText) as UpdateManifest;
     const url = manifest.coverAudit?.url;
     if (!isTrustedManifest(manifest) || !url || !isSafeRemoteRuleUrl(url)) {
       throw new Error('Invalid manifest or missing cover accuracy URL');
     }
-    const text = await HttpClient.getText(url,
-      'Mozilla/5.0 HarmonyOS ComicReader CoverAudit/1.0', 'https://github.com/');
+    const text = await RemoteRuleService.fetchTextWithFallback(url,
+      'Mozilla/5.0 HarmonyOS ComicReader CoverAudit/1.0', 'https://github.com/', 60000);
     const index = JSON.parse(text) as CoverAccuracyIndex;
     if (index.schema !== 'comic_cover_accuracy_index_v1' || !Array.isArray(index.entries) ||
       index.entries.length > 10000 || index.entries.length !== index.count) {
@@ -133,15 +171,15 @@ export class RemoteRuleService {
 
   static async fetchCoverDiscoveryRules(manifestUrl: string): Promise<CoverDiscoveryRuleIndex> {
     if (!isSafeRemoteRuleUrl(manifestUrl)) throw new Error('Manifest URL must use HTTPS');
-    const manifestText = await HttpClient.getText(manifestUrl,
-      'Mozilla/5.0 HarmonyOS ComicReader CoverRules/1.0', 'https://github.com/');
+    const manifestText = await RemoteRuleService.fetchTextWithFallback(manifestUrl,
+      'Mozilla/5.0 HarmonyOS ComicReader CoverRules/1.0', 'https://github.com/', 30000);
     const manifest = JSON.parse(manifestText) as UpdateManifest;
     const url = manifest.coverRules?.url;
     if (!isTrustedManifest(manifest) || !url || !isSafeRemoteRuleUrl(url)) {
       throw new Error('Invalid manifest or missing cover rules URL');
     }
-    const text = await HttpClient.getText(url,
-      'Mozilla/5.0 HarmonyOS ComicReader CoverRules/1.0', 'https://github.com/');
+    const text = await RemoteRuleService.fetchTextWithFallback(url,
+      'Mozilla/5.0 HarmonyOS ComicReader CoverRules/1.0', 'https://github.com/', 60000);
     const index = JSON.parse(text) as CoverDiscoveryRuleIndex;
     if (index.schema !== 'comic_cover_discovery_rules_v1' || !Array.isArray(index.rules) ||
       index.rules.length > 200 || index.rules.length !== index.count) {
@@ -182,10 +220,7 @@ export class RemoteRuleService {
   static async fetchFilterWords(baseUrl: string,
     onProgress?: (received: number, total: number) => void): Promise<string> {
     const url = baseUrl.replace('update_manifest.json', 'filter_words.txt');
-    if (onProgress) {
-      return await HttpClient.getTextWithProgressTimeout(url, SEARCH_UA, '', onProgress, 15000);
-    }
-    return await HttpClient.getTextWithTimeout(url, SEARCH_UA, '', 15000);
+    return await RemoteRuleService.fetchTextWithFallback(url, SEARCH_UA, '', 30000, onProgress);
   }
 }
 
