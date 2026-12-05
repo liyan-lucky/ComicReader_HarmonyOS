@@ -22,6 +22,7 @@ interface ManifestForCatalog {
 interface ManifestCatalogRef {
   version?: string;
   url?: string;
+  fullUrl?: string;
 }
 
 export interface CatalogUpdateRef {
@@ -97,8 +98,10 @@ export class CatalogService {
       throw new Error('Invalid manifest or missing catalog metadata');
     }
     if (!isSafeUrl(manifest.catalog.url)) throw new Error('Catalog URL must use HTTPS');
-    return { version: manifest.catalog.version, url: manifest.catalog.url,
-      fallbackUrls: getRemoteUrlCandidates(manifest.catalog.url) };
+    const candidates = getRemoteUrlCandidates(manifest.catalog.url);
+    const fullUrl = manifest.catalog.fullUrl;
+    if (fullUrl && isSafeUrl(fullUrl) && fullUrl !== manifest.catalog.url) candidates.unshift(fullUrl);
+    return { version: manifest.catalog.version, url: manifest.catalog.url, fallbackUrls: candidates };
   }
 
   static isNewerVersion(remoteVersion: string, localVersion?: string): boolean {

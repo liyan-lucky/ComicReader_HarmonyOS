@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.nw.cleansite.novel.hm",
     "vendor": "liyan_lucky",
-    "versionCode": 107004,
-    "versionName": "0.107.4",
+    "versionCode": 107005,
+    "versionName": "0.107.5",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }
