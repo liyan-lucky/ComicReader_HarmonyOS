@@ -8,6 +8,7 @@ import { looksLikeUrl, normalizeUserUrl } from '../common/UrlUtil';
 import { DEFAULT_SEARCH_ENGINES, buildEngineQuery, buildSearchEngineUrl, parseSearchEngineResults, isEngineConfigured, engineHeaders, searchEngineUserAgent, searchFilterConfig, buildDebugMatchInfo, setSearchResultFilterMode } from '../common/SearchEngines';
 import { RemoteRuleService, DEFAULT_REMOTE_RULE_URL } from '../common/RemoteRuleService';
 import { CatalogService } from '../common/CatalogService';
+import { CATALOG_TITLE_ROUTE, CatalogTitleIndex } from '../common/CatalogTitleIndex';
 import { LazyArrayDataSource } from '../common/LazyArrayDataSource';
 import { APP_VERSION, APP_BUILD_TIME } from '../common/BuildInfo';
 import {
@@ -98,6 +99,7 @@ struct Index {
   private shelfOpenSequence: number = 0;
   private catalogByDetail: Map<string, CatalogItem> = new Map<string, CatalogItem>();
   private readableCatalogByTitle: Map<string, CatalogItem> = new Map<string, CatalogItem>();
+  private catalogTitleIndex: CatalogTitleIndex = new CatalogTitleIndex();
   @State private shelfViewportWidth: number = 360;
   @State private shelfAdjacentDir: number = 0;
   @State private currentTitle: string = '';
@@ -717,6 +719,7 @@ struct Index {
     }
     this.remoteCatalog = catalog;
     this.catalogCategories = CatalogService.getCategories(catalog);
+    this.catalogTitleIndex.rebuild(this.catalogCategories);
     this.catalogTotalItems = catalog.totalItems !== undefined ? catalog.totalItems : CatalogService.getAllItems(catalog).length;
     const selectedExists = this.catalogCategories.some((cat: CatalogCategory) =>
       cat.id === this.selectedCatalogCategory);
@@ -801,7 +804,7 @@ struct Index {
   }
 
   private saveCatalogCache(catalog: RemoteCatalog): void {
-    if (this.catalogCachePath.length === 0) return;
+    if (this.catalogCachePath.length === 0) throw new Error('Catalog cache path is unavailable');
     const tempPath = this.catalogCachePath + '.tmp';
     try {
       const output: fs.File = fs.openSync(tempPath,
@@ -811,13 +814,13 @@ struct Index {
       } finally {
         fs.closeSync(output);
       }
-      if (fs.accessSync(this.catalogCachePath)) fs.unlinkSync(this.catalogCachePath);
       fs.renameSync(tempPath, this.catalogCachePath);
     } catch (e) {
       try {
         if (fs.accessSync(tempPath)) fs.unlinkSync(tempPath);
       } catch (ignored) {
       }
+      throw new Error('Failed to replace catalog cache: ' + JSON.stringify(e));
     }
   }
 
@@ -2155,39 +2158,22 @@ struct Index {
   }
 
   private searchLocalCatalog(keyword: string): void {
-    if (this.remoteCatalog === null) return;
-    const expected = keyword.toLowerCase().replace(/\s+/g, '');
-    if (expected.length === 0) return;
-    const categories = CatalogService.getCategories(this.remoteCatalog);
-    for (let i = 0; i < categories.length; i++) {
-      const categoryName = categories[i].name.toLowerCase().replace(/\s+/g, '');
-      const categoryId = categories[i].id.toLowerCase().replace(/\s+/g, '');
-      const categoryMatched = categoryName.indexOf(expected) >= 0 || categoryId.indexOf(expected) >= 0;
-      const items = CatalogService.getItemsForCategory(this.remoteCatalog, categories[i].id);
-      for (let j = 0; j < items.length; j++) {
-        const item = items[j];
-        // Search must never advertise legacy entries that were accepted by the
-        // old decorative-image heuristic.
-        if (item.validationPolicy !== 'readability-v5') continue;
-        const titleMatched = item.title.toLowerCase().replace(/\s+/g, '').indexOf(expected) >= 0;
-        if (!titleMatched && !categoryMatched) continue;
-        const source = this.preferredCatalogSource(item);
-        if (source === null || !source.detailUrl || source.detailUrl.length === 0) continue;
-        if (!source.chapters || source.chapters.length !== (item.verifiedChapterCount ?? 0)) continue;
-        this.appendResults([{
-          title: item.title,
-          url: source.detailUrl,
-          cover: source.coverUrl ?? '',
-          sourceId: this.findRuleByUrl(source.detailUrl).id,
-          sourceName: source.domain,
-          isChapter: false,
-          resultType: 'catalog',
-          groupName: item.title,
-          description: categories[i].name + ' · ' + (item.verifiedChapterCount ?? 0) + this.t('chapters_unit'),
-          category: categories[i].name
-        }]);
-      }
+    if (this.remoteCatalog === null || this.languageMode === 'english') return;
+    const localResults: SearchResultItem[] = [];
+    for (const entry of this.catalogTitleIndex.find(keyword, Math.max(1, Math.floor(this.maxSearchResults / 2)))) {
+      const item = entry.item;
+      if (this.isCatalogNavigationItem(item)) continue;
+      const source = item.validationPolicy === 'readability-v5' ? this.preferredCatalogSource(item) : null;
+      const detailUrl = source?.detailUrl ?? '';
+      const direct = detailUrl.length > 0 && (source?.chapters?.length ?? 0) > 0;
+      localResults.push({ title: item.title, url: direct ? detailUrl : CATALOG_TITLE_ROUTE + item.id,
+        cover: source?.coverUrl ?? '', sourceId: direct ? this.findRuleByUrl(detailUrl).id : 'catalog-title',
+        sourceName: direct ? (source?.domain ?? '') : this.catalogStage('在线书目', 'Online catalog'),
+        isChapter: false, resultType: 'catalog', groupName: item.title, category: entry.categoryName,
+        description: direct ? entry.categoryName + ' · ' + (item.verifiedChapterCount ?? 0) + this.t('chapters_unit') :
+          this.catalogStage('目录已收录，点击查找可读来源', 'Catalog title; tap to find a reading source') });
     }
+    this.appendResults(localResults);
     if (this.results.length > 0) {
       this.statusText = this.t('search_complete') + this.results.length + this.t('results_suffix');
     }
@@ -3426,6 +3412,11 @@ struct Index {
 
   private openSearchResult(item: SearchResultItem): void {
     this.lastOpenedSearchUrl = item.url;
+    if (item.url.startsWith(CATALOG_TITLE_ROUTE)) {
+      const entry = this.catalogTitleIndex.lookupRoute(item.url);
+      if (entry !== null) this.openShelfBook(entry);
+      return;
+    }
     const verifiedItem = this.catalogItemForExactTitle(item.title) ?? this.catalogItemForExactTitle(this.searchTitle);
     const verifiedSource = verifiedItem ? this.preferredCatalogSource(verifiedItem) : null;
     const candidates: SearchResultItem[] = [];
@@ -3439,7 +3430,8 @@ struct Index {
     const key = this.searchTitleKey(item.title);
     for (let i = 0; i < this.results.length; i++) {
       const candidate = this.results[i];
-      if (candidate.url === item.url || this.searchTitleKey(candidate.title) !== key) continue;
+      if (candidate.url === item.url || candidate.url.startsWith(CATALOG_TITLE_ROUTE) ||
+        this.searchTitleKey(candidate.title) !== key) continue;
       candidates.push(candidate);
     }
     candidates.sort((left: SearchResultItem, right: SearchResultItem): number =>
@@ -4249,7 +4241,7 @@ struct Index {
             this.catalogProgressPercent = total > 0 ? Math.min(100, Math.floor(received * 100 / total)) : 0;
             this.updateProgressPercent = this.catalogProgressPercent;
             this.updateProgressText = this.catalogProgressPercent + '% · ' + this.formatBytes(received) + ' / ' + this.formatBytes(total);
-          }, update.fallbackUrls);
+          }, update.fallbackUrls, update.version);
         if (catalog.version === update.version) {
           this.catalogUpdateStatus = this.catalogStage('下载完成，正在校验并写入缓存…', 'Download complete. Validating and caching…');
           this.remoteCatalogItemCount = catalog.totalItems !== undefined ? catalog.totalItems : CatalogService.getAllItems(catalog).length;
@@ -4654,8 +4646,13 @@ struct Index {
         Text(this.t('update_time') + this.resultUpdate(item)).fontSize(12).fontColor(this.secondaryText()).margin({ top: 4 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Row() {
           Text(this.siteTypeTag(item.url, item.title)).fontSize(11).fontColor('#FFFFFF').padding({ left: 8, right: 8, top: 3, bottom: 3 }).backgroundColor(this.actionBg()).borderRadius(10)
-          Text(item.url).fontSize(11).fontColor('#0A84FF').layoutWeight(1).margin({ left: 8 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).hitTestBehavior(HitTestMode.Block).onClick(() => this.openInBrowser(item.url, item.title))
-            .gesture(LongPressGesture().onAction(() => { this.statusText = this.t('url_copied'); this.copyToClipboard(item.url); }))
+          if (item.url.startsWith(CATALOG_TITLE_ROUTE)) {
+            Text(item.description ?? '').fontSize(11).fontColor(this.secondaryText()).layoutWeight(1)
+              .margin({ left: 8 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else {
+            Text(item.url).fontSize(11).fontColor('#0A84FF').layoutWeight(1).margin({ left: 8 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).hitTestBehavior(HitTestMode.Block).onClick(() => this.openInBrowser(item.url, item.title))
+              .gesture(LongPressGesture().onAction(() => { this.statusText = this.t('url_copied'); this.copyToClipboard(item.url); }))
+          }
         }.width('100%').margin({ top: 7 })
         if (this.showDebugInfo) {
           Text('[' + this.debugSourceKind(item) + '] ' + item.sourceName + ' · ' + item.sourceId + ' · ' + this.debugResultTypeCN(item.resultType)).fontSize(9).fontColor(this.colorfulValue('src-' + item.sourceId)).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%').margin({ top: 4 })
@@ -4672,6 +4669,7 @@ struct Index {
     .margin({ bottom: 10 })
     .onClick(() => { if (!this.isLongPressing) this.openSearchResult(item); })
     .parallelGesture(LongPressGesture({ repeat: false, duration: 500 }).onAction((event: GestureEvent) => {
+      if (item.url.startsWith(CATALOG_TITLE_ROUTE)) return;
       this.isLongPressing = true;
       this.bookLongPressTitle = item.title;
       this.bookLongPressUrl = item.url;
@@ -4704,6 +4702,7 @@ struct Index {
     .margin({ bottom: 8, right: '2%' })
     .onClick(() => { if (!this.isLongPressing) this.openSearchResult(item); })
     .parallelGesture(LongPressGesture({ repeat: false, duration: 500 }).onAction((event: GestureEvent) => {
+      if (item.url.startsWith(CATALOG_TITLE_ROUTE)) return;
       this.isLongPressing = true;
       this.bookLongPressTitle = item.title;
       this.bookLongPressUrl = item.url;

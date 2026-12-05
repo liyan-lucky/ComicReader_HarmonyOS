@@ -61,13 +61,13 @@ export class HttpClient {
   }
 
   static async getTextWithProgressTimeout(url: string, userAgent: string, referer: string,
-    onProgress: (received: number, total: number) => void, readTimeout: number): Promise<string> {
-    return HttpClient.requestText(url, userAgent, referer, {}, onProgress, readTimeout, true);
+    onProgress: (received: number, total: number) => void, readTimeout: number, maxLimit?: number): Promise<string> {
+    return HttpClient.requestText(url, userAgent, referer, {}, onProgress, readTimeout, true, maxLimit);
   }
 
   static async getTextWithTimeout(url: string, userAgent: string, referer: string,
-    readTimeout: number): Promise<string> {
-    return HttpClient.requestText(url, userAgent, referer, {}, undefined, readTimeout);
+    readTimeout: number, maxLimit?: number): Promise<string> {
+    return HttpClient.requestText(url, userAgent, referer, {}, undefined, readTimeout, maxLimit !== undefined, maxLimit);
   }
 
   static async getTextWithHeaders(url: string, userAgent: string, referer: string, extraHeaders: Record<string, string>): Promise<string> {
@@ -76,7 +76,7 @@ export class HttpClient {
 
   private static async requestText(url: string, userAgent: string, referer: string,
     extraHeaders: Record<string, string>, onProgress?: (received: number, total: number) => void,
-    readTimeout: number = 20000, useArrayBuffer: boolean = false): Promise<string> {
+    readTimeout: number = 20000, useArrayBuffer: boolean = false, maxLimit?: number): Promise<string> {
     if (!isAllowedHttpUrl(url)) {
       throw new Error('Only HTTP/HTTPS URLs are allowed');
     }
@@ -103,13 +103,15 @@ export class HttpClient {
       });
     }
     try {
-      const response = await request.request(url, {
+      const options: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: headers,
         connectTimeout: 15000,
         readTimeout: readTimeout,
         expectDataType: useArrayBuffer ? http.HttpDataType.ARRAY_BUFFER : http.HttpDataType.STRING
-      });
+      };
+      if (maxLimit !== undefined) options.maxLimit = maxLimit;
+      const response = await request.request(url, options);
       if (response.responseCode < 200 || response.responseCode >= 400) {
         throw new Error('HTTP ' + response.responseCode);
       }

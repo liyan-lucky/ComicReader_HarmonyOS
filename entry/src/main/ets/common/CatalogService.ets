@@ -12,6 +12,7 @@ const EXPECTED_MANIFEST_SCHEMA: string = 'comic_reader_update_manifest_v1';
 // tens of thousands of names; the App falls back to its normal all-web search
 // for entries that have not yet received a verified source.
 const MAX_CATALOG_ITEMS: number = 100000;
+const MAX_CATALOG_BYTES: number = 48 * 1024 * 1024;
 
 interface ManifestForCatalog {
   schema?: string;
@@ -38,31 +39,47 @@ function isTrustedCatalog(parsed: RemoteCatalog): boolean {
   if (parsed.schema !== LEGACY_CATALOG_SCHEMA && parsed.schema !== INCREMENTAL_CATALOG_SCHEMA) {
     return false;
   }
-  if (parsed.totalItems !== undefined && parsed.totalItems > MAX_CATALOG_ITEMS) {
-    return false;
+  if (!parsed.version || !parsed.categories) return false;
+  const keys = Object.keys(parsed.categories);
+  let count = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const category = parsed.categories[keys[i]];
+    if (!category || !Array.isArray(category.items) || category.items.length !== category.count) return false;
+    for (let j = 0; j < category.items.length; j++) {
+      const item = category.items[j];
+      if (!item || typeof item.id !== 'string' || typeof item.title !== 'string' || !Array.isArray(item.sources)) {
+        return false;
+      }
+    }
+    count += category.items.length;
   }
-  return true;
+  return count > 0 && count <= MAX_CATALOG_ITEMS && (parsed.totalItems === undefined || parsed.totalItems === count) &&
+    (parsed.categoryCount === undefined || parsed.categoryCount === keys.length);
 }
 
 export class CatalogService {
   private static async fetchTextWithFallback(url: string, userAgent: string, referer: string,
     readTimeout: number, onProgress?: (received: number, total: number) => void,
-    explicitCandidates?: string[]): Promise<string> {
+    explicitCandidates?: string[], validate?: (text: string) => void, maxLimit?: number): Promise<string> {
     const candidates = explicitCandidates === undefined || explicitCandidates.length === 0
       ? getRemoteUrlCandidates(url) : explicitCandidates;
     let lastError: Error | null = null;
     for (let i = 0; i < candidates.length; i++) {
       try {
+        let text: string;
         if (onProgress) {
           // Do not let an edge that accepts a connection but never starts
           // delivering bytes consume the whole 15-minute foreground budget.
           // After 90 seconds the next independent CDN edge gets a chance;
           // mirrors retain the full budget for genuinely slow mobile links.
           const candidateTimeout = i === 0 ? Math.min(readTimeout, 90000) : readTimeout;
-          return await HttpClient.getTextWithProgressTimeout(candidates[i], userAgent, referer,
-            onProgress, candidateTimeout);
+          text = await HttpClient.getTextWithProgressTimeout(candidates[i], userAgent, referer,
+            onProgress, candidateTimeout, maxLimit);
+        } else {
+          text = await HttpClient.getTextWithTimeout(candidates[i], userAgent, referer, readTimeout, maxLimit);
         }
-        return await HttpClient.getTextWithTimeout(candidates[i], userAgent, referer, readTimeout);
+        if (validate) validate(text);
+        return text;
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
         if (onProgress && i + 1 < candidates.length) onProgress(0, 0);
@@ -99,18 +116,34 @@ export class CatalogService {
   }
 
   static async fetchCatalogFromUrl(catalogUrl: string,
-    onProgress?: (received: number, total: number) => void, fallbackUrls?: string[]): Promise<RemoteCatalog> {
+    onProgress?: (received: number, total: number) => void, fallbackUrls?: string[],
+    expectedVersion?: string): Promise<RemoteCatalog> {
     if (!isSafeUrl(catalogUrl)) throw new Error('Catalog URL must use HTTPS');
-    const text = await CatalogService.fetchTextWithFallback(catalogUrl,
-      'Mozilla/5.0 HarmonyOS ComicReader Catalog/1.0', 'https://github.com/', 900000, onProgress, fallbackUrls);
-    const parsed = JSON.parse(text) as RemoteCatalog;
-    if (!isTrustedCatalog(parsed)) throw new Error('Invalid remote catalog');
-    return parsed;
+    let catalog: RemoteCatalog = {};
+    await CatalogService.fetchTextWithFallback(catalogUrl,
+      'Mozilla/5.0 HarmonyOS ComicReader Catalog/1.0', 'https://github.com/', 900000, onProgress, fallbackUrls,
+      (text: string): void => {
+        const parsed = JSON.parse(text) as RemoteCatalog;
+        if (!isTrustedCatalog(parsed)) throw new Error('Invalid remote catalog');
+        if (expectedVersion && parsed.version !== expectedVersion) throw new Error('Catalog version mismatch');
+        const categories = parsed.categories;
+        if (categories) {
+          for (const key of Object.keys(categories)) {
+            for (const item of categories[key].items) {
+              if (!item.category) item.category = key;
+              if (!item.language) item.language = parsed.language?.code ?? 'zh-Hans';
+            }
+          }
+        }
+        catalog = parsed;
+      }, MAX_CATALOG_BYTES);
+    return catalog;
   }
 
   static async fetchCatalog(catalogUrl?: string): Promise<RemoteCatalog> {
-    const url = catalogUrl ? catalogUrl : (await CatalogService.fetchCatalogUpdate()).url;
-    return CatalogService.fetchCatalogFromUrl(url);
+    if (catalogUrl) return CatalogService.fetchCatalogFromUrl(catalogUrl);
+    const ref = await CatalogService.fetchCatalogUpdate();
+    return CatalogService.fetchCatalogFromUrl(ref.url, undefined, ref.fallbackUrls, ref.version);
   }
 
   static getCategories(catalog: RemoteCatalog): CatalogCategory[] {
